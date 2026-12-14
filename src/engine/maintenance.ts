@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import type { DbAdapter } from '../db/driver.js';
 
 export interface MaintenanceConfig {
   confidenceDecayFactor: number;
@@ -68,7 +68,7 @@ const DRY_RUN_ABORT = new Error('history-compaction dry-run rollback');
  * so the returned count reflects what WOULD be removed without persisting it.
  */
 export function runHistoryCompaction(
-  db: Database.Database,
+  db: DbAdapter,
   namespace: string = 'default',
   keepVersions: number,
   dryRun: boolean = false,
@@ -113,7 +113,7 @@ export function runHistoryCompaction(
  * - Detect orphan nodes (no edges, not rule/concept)
  */
 export function runMaintenance(
-  db: Database.Database,
+  db: DbAdapter,
   namespace: string = 'default',
   config: Partial<MaintenanceConfig> = {},
 ): MaintenanceReport {
@@ -146,6 +146,7 @@ export function runMaintenance(
         last_decayed_at = strftime('%Y-%m-%dT%H:%M:%f','now')
     WHERE namespace = @ns
       AND archived = 0
+      AND type NOT IN ('rule', 'preference')
       AND updated_at < datetime('now', @daysAgo)
       AND CAST(julianday('now')
                - MAX(julianday(updated_at), julianday(IFNULL(last_decayed_at, updated_at)))
@@ -176,6 +177,7 @@ export function runMaintenance(
     SET archived = 1
     WHERE namespace = @ns
       AND archived = 0
+      AND type NOT IN ('rule', 'preference')
       AND confidence < @threshold
       AND updated_at < datetime('now', @graceAgo)
   `);
@@ -196,7 +198,7 @@ export function runMaintenance(
     SELECT n.id FROM nodes n
     WHERE n.namespace = @ns
       AND n.archived = 0
-      AND n.type NOT IN ('rule', 'concept')
+      AND n.type NOT IN ('rule', 'concept', 'preference')
       AND NOT EXISTS (
         SELECT 1 FROM edges e WHERE e.source_id = n.id AND e.namespace = @ns
       )
@@ -231,7 +233,7 @@ export function runMaintenance(
 
 /** Get counts of active vs archived nodes (scoped to namespace) */
 export function getStateStats(
-  db: Database.Database,
+  db: DbAdapter,
   namespace: string = 'default',
 ): {
   activeNodes: number;

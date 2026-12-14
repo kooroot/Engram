@@ -9,6 +9,9 @@ import { resolveEmbeddingProvider } from '../service.js';
 import { renderBanner } from './banner.js';
 import { getInstructionStatuses } from './agent-instructions.js';
 
+import { openDatabase, getSqliteDriverInfo } from '../db/driver.js';
+import { loadTokensFile, resolveTokensFilePath } from '../auth/tokens.js';
+
 type CheckStatus = 'ok' | 'warn' | 'fail';
 interface CheckResult {
   status: CheckStatus;
@@ -19,22 +22,32 @@ interface CheckResult {
 
 async function checkSqliteBindings(): Promise<CheckResult> {
   try {
-    const mod = await import('better-sqlite3');
-    const DatabaseCtor = (mod.default ?? mod) as unknown as new (p: string) => { close: () => void };
-    const db = new DatabaseCtor(':memory:');
+    const db = openDatabase(':memory:');
+    let vecDetail = 'sqlite-vec disabled';
+    try {
+      const req = createRequire(import.meta.url);
+      const sqliteVec = req('sqlite-vec') as { load: (d: unknown) => void };
+      sqliteVec.load(db);
+      const ver = db.prepare('SELECT vec_version() AS v').get() as { v?: string } | undefined;
+      vecDetail = `sqlite-vec ${ver?.v ?? 'loaded'}`;
+    } catch {
+      // sqlite-vec optional
+    }
     db.close();
-    return { status: 'ok', label: 'sqlite bindings', detail: 'better-sqlite3 native module loaded' };
+    const info = getSqliteDriverInfo();
+    const customSuffix = info.customLib ? `, lib=${info.customLib}` : '';
+    return {
+      status: 'ok',
+      label: 'sqlite driver',
+      detail: `${info.driver} (${vecDetail}${customSuffix})`,
+    };
   } catch (err) {
     const msg = (err as Error).message;
-    const isMissingBindings = /Could not locate the bindings file/i.test(msg) || /bindings/i.test(msg);
     return {
       status: 'fail',
-      label: 'sqlite bindings',
-      detail: isMissingBindings
-        ? 'better-sqlite3 native module not compiled (bun skipped install scripts)'
-        : `load error: ${msg.slice(0, 120)}`,
-      fix: 'Reinstall with scripts enabled: `bun install -g @kooroot/engram@latest --trust` '
-        + 'or `npm install -g @kooroot/engram`',
+      label: 'sqlite driver',
+      detail: `load error: ${msg.slice(0, 140)}`,
+      fix: 'Run with Bun (`bun >= 1.2`) or Node.js (`>= 22.5`). On macOS with Bun, install Homebrew sqlite (`brew install sqlite`) for sqlite-vec.',
     };
   }
 }
@@ -376,9 +389,8 @@ async function probeBindingsInChild(fromDir: string): Promise<boolean> {
     const script = `
       (async () => {
         try {
-          const m = await import('better-sqlite3');
-          const C = m.default ?? m;
-          const db = new C(':memory:');
+          const { openDatabase } = await import('./dist/db/driver.js');
+          const db = openDatabase(':memory:');
           db.close();
           process.exit(0);
         } catch { process.exit(1); }
@@ -395,94 +407,170 @@ async function probeBindingsInChild(fromDir: string): Promise<boolean> {
 
 async function attemptAutoFix(): Promise<boolean> {
   const pkgDir = getPackageDir();
-  console.log(chalk.bold('\n  Attempting auto-fix for native modules…\n'));
+  console.log(chalk.bold('\n  Attempting auto-fix for sqlite-vec extension…\n'));
 
-  const bsqDir = findNativeModuleDir('better-sqlite3', pkgDir);
   const vecDir = findNativeModuleDir('sqlite-vec', pkgDir);
-
-  if (!bsqDir) {
-    console.log(chalk.red('  Could not locate better-sqlite3 module via require.resolve.'));
-    console.log(chalk.cyan('  Fix manually: npm install -g @kooroot/engram'));
-    return false;
-  }
-  console.log(chalk.dim(`  Found better-sqlite3 at ${bsqDir}`));
-  if (vecDir) console.log(chalk.dim(`  Found sqlite-vec at ${vecDir}`));
-  console.log('');
-
-  const hasNpm = await hasCommand('npm');
-  const hasBun = await hasCommand('bun');
-
-  // Strategy 1 (primary): npm install in the module dir.
-  // `npm install` runs the package's install lifecycle script; for better-sqlite3 that means
-  // `prebuild-install || npm run build-release`, which downloads the prebuilt .node binary.
-  // This is the ONLY reliable way — `npm rebuild` would try to compile from source and needs a toolchain.
-  if (hasNpm) {
-    console.log(chalk.dim('  Strategy 1: npm install in better-sqlite3 dir (runs install script → downloads prebuilt)'));
-    const bsqOk = await runCommand('npm', ['install', '--no-save'], bsqDir);
-    let vecOk = true;
-    if (vecDir && bsqOk) {
-      console.log('');
-      console.log(chalk.dim('  Also: npm install in sqlite-vec dir'));
-      vecOk = await runCommand('npm', ['install', '--no-save'], vecDir);
-    }
-    if (bsqOk && vecOk) {
-      console.log('');
-      console.log(chalk.dim('  Re-probing bindings in a fresh process…'));
-      if (await probeBindingsInChild(pkgDir)) return true;
-      console.log(chalk.yellow('  Bindings still not loading — trying next strategy…\n'));
-    } else {
-      console.log(chalk.yellow('  npm install in module dir failed — trying next strategy…\n'));
+  if (vecDir) {
+    console.log(chalk.dim(`  Found sqlite-vec at ${vecDir}`));
+    const hasNpm = await hasCommand('npm');
+    if (hasNpm) {
+      await runCommand('npm', ['install', '--no-save'], vecDir);
     }
   }
-
-  // Strategy 2: invoke prebuild-install directly if it's present in the module's nested deps.
-  const prebuildBin = path.join(bsqDir, 'node_modules', '.bin', 'prebuild-install');
-  if (fs.existsSync(prebuildBin)) {
-    console.log(chalk.dim('  Strategy 2: prebuild-install directly'));
-    const ok = await runCommand(prebuildBin, ['-r', 'napi'], bsqDir);
-    if (ok) {
-      console.log('');
-      console.log(chalk.dim('  Re-probing bindings in a fresh process…'));
-      if (await probeBindingsInChild(pkgDir)) return true;
-    }
-  }
-
-  // Strategy 3: bun install with forced scripts in the module dir.
-  if (hasBun) {
-    console.log(chalk.dim('  Strategy 3: bun install --force in better-sqlite3 dir'));
-    const ok = await runCommand('bun', ['install', '--force'], bsqDir);
-    if (ok) {
-      console.log('');
-      console.log(chalk.dim('  Re-probing bindings in a fresh process…'));
-      if (await probeBindingsInChild(pkgDir)) return true;
-    }
-  }
-
-  // Strategy 4: full reinstall via npm at the engram package (last resort)
-  if (hasNpm) {
-    console.log('');
-    console.log(chalk.dim('  Strategy 4: npm install at engram package root (full reinstall of deps)'));
-    const ok = await runCommand('npm', ['install', '--no-save'], pkgDir);
-    if (ok) {
-      console.log('');
-      console.log(chalk.dim('  Re-probing bindings in a fresh process…'));
-      if (await probeBindingsInChild(pkgDir)) return true;
-    }
-  }
-
-  return false;
+  return probeBindingsInChild(pkgDir);
 }
 
 export interface DoctorOptions {
   fix?: boolean;
   quiet?: boolean;
+  remote?: boolean;
+  url?: string;
+}
+
+async function checkRemoteAuth(dataDir: string): Promise<CheckResult[]> {
+  const checks: CheckResult[] = [];
+  const tokensPath = resolveTokensFilePath(dataDir);
+  if (tokensPath && fs.existsSync(tokensPath)) {
+    try {
+      const cfg = loadTokensFile(tokensPath);
+      const stat = fs.statSync(tokensPath);
+      const worldReadable = (stat.mode & 0o077) !== 0;
+      checks.push({
+        status: worldReadable ? 'warn' : 'ok',
+        label: 'tokens.yaml',
+        detail: `${tokensPath} (${cfg.tokens.length} tokens, ${cfg.oauth_clients.length} OAuth clients${worldReadable ? ' — loose perms!' : ''})`,
+        ...(worldReadable ? { fix: `chmod 600 ${tokensPath}` } : {}),
+      });
+    } catch (err) {
+      checks.push({
+        status: 'fail',
+        label: 'tokens.yaml',
+        detail: `invalid schema at ${tokensPath}: ${(err as Error).message.slice(0, 120)}`,
+        fix: 'Fix tokens.yaml syntax (see docs/REMOTE_MCP.md).',
+      });
+    }
+  } else if (process.env['ENGRAM_API_TOKEN']) {
+    checks.push({
+      status: 'warn',
+      label: 'tokens.yaml',
+      detail: 'not found (falling back to ENGRAM_API_TOKEN wildcard auth)',
+      fix: 'Create ~/.engram/tokens.yaml for per-agent agent_id and scope isolation.',
+    });
+  } else {
+    checks.push({
+      status: 'warn',
+      label: 'remote auth',
+      detail: 'no tokens.yaml and no ENGRAM_API_TOKEN (server runs unauthenticated!)',
+      fix: 'Create ~/.engram/tokens.yaml before exposing /mcp over a public tunnel.',
+    });
+  }
+
+  const hasCloudflared = await hasCommand('cloudflared');
+  const hasTailscale = await hasCommand('tailscale');
+  if (hasCloudflared || hasTailscale) {
+    const available = [
+      hasCloudflared ? 'cloudflared' : null,
+      hasTailscale ? 'tailscale' : null,
+    ].filter(Boolean).join(', ');
+    checks.push({
+      status: 'ok',
+      label: 'https tunnel',
+      detail: `available: ${available}`,
+    });
+  } else {
+    checks.push({
+      status: 'warn',
+      label: 'https tunnel',
+      detail: 'neither cloudflared nor tailscale found on PATH',
+      fix: 'Install `brew install cloudflared` or Tailscale Funnel (see docs/REMOTE_MCP.md).',
+    });
+  }
+
+  return checks;
+}
+
+async function checkRemoteEndpoint(baseUrl: string): Promise<CheckResult[]> {
+  const trimmed = baseUrl.replace(/\/+$/, '');
+  const checks: CheckResult[] = [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const healthRes = await fetch(`${trimmed}/api/health`, { signal: controller.signal });
+    if (!healthRes.ok) {
+      checks.push({
+        status: 'fail',
+        label: 'remote /api/health',
+        detail: `HTTP ${healthRes.status} from ${trimmed}/api/health`,
+      });
+    } else {
+      const json = await healthRes.json() as { version?: string; mcp?: boolean; auth?: boolean };
+      checks.push({
+        status: 'ok',
+        label: 'remote /api/health',
+        detail: `${trimmed} v${json.version ?? '?'} (mcp=${Boolean(json.mcp)}, auth=${Boolean(json.auth)})`,
+      });
+    }
+
+    const oauthRes = await fetch(`${trimmed}/.well-known/oauth-authorization-server`, { signal: controller.signal });
+    if (oauthRes.ok) {
+      const meta = await oauthRes.json() as { issuer?: string; token_endpoint?: string };
+      checks.push({
+        status: 'ok',
+        label: 'oauth 2.1 metadata',
+        detail: `issuer=${meta.issuer ?? '?'} token=${meta.token_endpoint ?? '?'}`,
+      });
+    } else {
+      checks.push({
+        status: 'warn',
+        label: 'oauth 2.1 metadata',
+        detail: `HTTP ${oauthRes.status} from /.well-known/oauth-authorization-server`,
+      });
+    }
+
+    const mcpRes = await fetch(`${trimmed}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      signal: controller.signal,
+    });
+    if (mcpRes.status === 401) {
+      const wwwAuth = mcpRes.headers.get('www-authenticate') ?? '';
+      checks.push({
+        status: 'ok',
+        label: 'remote /mcp gate',
+        detail: `auth enforced (401${wwwAuth.includes('resource_metadata') ? ' + OAuth resource_metadata' : ''})`,
+      });
+    } else if (mcpRes.ok || mcpRes.status === 400) {
+      checks.push({
+        status: 'ok',
+        label: 'remote /mcp gate',
+        detail: `reachable (HTTP ${mcpRes.status})`,
+      });
+    } else {
+      checks.push({
+        status: 'warn',
+        label: 'remote /mcp gate',
+        detail: `unexpected HTTP ${mcpRes.status}`,
+      });
+    }
+  } catch (err) {
+    checks.push({
+      status: 'warn',
+      label: 'remote server probe',
+      detail: `unreachable at ${trimmed} (${(err as Error).message.slice(0, 80)})`,
+      fix: 'Start the server with `engram serve --port 3333` (or pass `--url https://...`).',
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+  return checks;
 }
 
 export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
   if (!options.quiet) {
     console.log(renderBanner());
   }
-  console.log(chalk.bold('\nEngram Doctor\n'));
+  console.log(chalk.bold(options.remote ? '\nEngram Doctor (Remote MCP)\n' : '\nEngram Doctor\n'));
 
   const config = loadConfig();
   const dataDir = config.dataDir;
@@ -506,6 +594,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
   results.push(checkAgentInstructions());
   results.push(checkMemoryHealth(config.dataDir));
 
+  if (options.remote) {
+    results.push(...await checkRemoteAuth(config.dataDir));
+    const probeUrl = options.url ?? process.env['ENGRAM_PUBLIC_URL'] ?? 'http://127.0.0.1:3333';
+    results.push(...await checkRemoteEndpoint(probeUrl));
+  }
+
   results.forEach(printRow);
 
   const fails = results.filter(r => r.status === 'fail').length;
@@ -526,11 +620,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
       return;
     }
     console.log(chalk.red('  Auto-fix did not succeed. Manual options:'));
-    const bsqDir = findNativeModuleDir('better-sqlite3', getPackageDir());
-    if (bsqDir) {
-      console.log(chalk.cyan(`    cd ${bsqDir} && npm install`));
-    }
-    console.log(chalk.cyan(`    npm install -g @kooroot/engram          # full reinstall via npm`));
+    console.log(chalk.cyan(`    bun install -g @kooroot/engram          # reinstall with Bun`));
+    console.log(chalk.cyan(`    brew install sqlite                     # macOS libsqlite3 for sqlite-vec`));
     console.log('');
     process.exitCode = 1;
     return;
@@ -538,8 +629,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
 
   if (fails > 0) {
     console.log(chalk.red(`${fails} fail${fails === 1 ? '' : 's'}, ${warns} warning${warns === 1 ? '' : 's'}.`));
-    if (results.some(r => r.label === 'sqlite bindings' && r.status === 'fail')) {
-      console.log(chalk.dim('  Tip: re-run with `engram doctor --fix` to auto-rebuild native modules.'));
+    if (results.some(r => r.label === 'sqlite driver' && r.status === 'fail')) {
+      console.log(chalk.dim('  Tip: re-run with `engram doctor --fix` or run with Bun >= 1.2 / Node >= 22.5.'));
     }
     process.exitCode = 1;
   } else if (warns > 0) {

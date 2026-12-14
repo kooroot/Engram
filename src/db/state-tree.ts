@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import type { DbAdapter, DbStatement } from './driver.js';
 import { ulid } from 'ulid';
 import type {
   Node,
@@ -7,6 +7,7 @@ import type {
   EdgeRow,
   MutationOp,
   MutationResult,
+  MutationAttribution,
   LinkOp,
   LinkResult,
 } from '../types/index.js';
@@ -15,9 +16,10 @@ import { safeJsonParse } from '../utils.js';
 import { metrics, startTimer, safeNamespaceLabel } from '../metrics.js';
 import { makeProbeCached, matchProbes, type MatchReason } from '../engine/dedup.js';
 import { HISTORY_PRUNE_SQL } from '../engine/maintenance.js';
+import { resolveScopedNodes } from '../engine/scopes.js';
 import type { EventLog } from './event-log.js';
 
-type Stmt = Database.Statement;
+type Stmt = DbStatement;
 
 /**
  * Callback invoked after a successful mutation with affected node IDs.
@@ -73,7 +75,7 @@ export class StateTree {
   private pendingCallbacks: Set<Promise<void>> = new Set();
 
   constructor(
-    private db: Database.Database,
+    private db: DbAdapter,
     private eventLog: EventLog,
     namespace: string = 'default',
     /** Per-node node_history retention cap (newest N + original v1). 0 = unlimited
@@ -85,9 +87,9 @@ export class StateTree {
 
     // -- Nodes --
     this.insertNodeStmt = db.prepare(`
-      INSERT INTO nodes (id, type, name, properties, summary, confidence, created_at, updated_at, event_id, namespace)
+      INSERT INTO nodes (id, type, name, properties, summary, confidence, created_at, updated_at, event_id, namespace, source_agent, task_id)
       VALUES (@id, @type, @name, @properties, @summary, @confidence,
-              strftime('%Y-%m-%dT%H:%M:%f','now'), strftime('%Y-%m-%dT%H:%M:%f','now'), @event_id, @namespace)
+              strftime('%Y-%m-%dT%H:%M:%f','now'), strftime('%Y-%m-%dT%H:%M:%f','now'), @event_id, @namespace, @source_agent, @task_id)
     `);
 
     this.getNodeByIdStmt = db.prepare('SELECT * FROM nodes WHERE id = ? AND namespace = ?');
@@ -108,7 +110,9 @@ export class StateTree {
         confidence = @confidence,
         updated_at = strftime('%Y-%m-%dT%H:%M:%f','now'),
         version = version + 1,
-        event_id = @event_id
+        event_id = @event_id,
+        source_agent = COALESCE(@source_agent, source_agent),
+        task_id = COALESCE(@task_id, task_id)
       WHERE id = @id AND namespace = @namespace
     `);
 
@@ -116,9 +120,9 @@ export class StateTree {
 
     // -- Edges --
     this.insertEdgeStmt = db.prepare(`
-      INSERT INTO edges (id, source_id, predicate, target_id, properties, confidence, created_at, updated_at, event_id, namespace)
+      INSERT INTO edges (id, source_id, predicate, target_id, properties, confidence, created_at, updated_at, event_id, namespace, source_agent, task_id)
       VALUES (@id, @source_id, @predicate, @target_id, @properties, @confidence,
-              strftime('%Y-%m-%dT%H:%M:%f','now'), strftime('%Y-%m-%dT%H:%M:%f','now'), @event_id, @namespace)
+              strftime('%Y-%m-%dT%H:%M:%f','now'), strftime('%Y-%m-%dT%H:%M:%f','now'), @event_id, @namespace, @source_agent, @task_id)
     `);
 
     this.getEdgeByIdStmt = db.prepare('SELECT * FROM edges WHERE id = ? AND namespace = ?');
@@ -138,7 +142,9 @@ export class StateTree {
         confidence = @confidence,
         updated_at = strftime('%Y-%m-%dT%H:%M:%f','now'),
         version = version + 1,
-        event_id = @event_id
+        event_id = @event_id,
+        source_agent = COALESCE(@source_agent, source_agent),
+        task_id = COALESCE(@task_id, task_id)
       WHERE id = @id AND namespace = @namespace
     `);
 
@@ -154,8 +160,8 @@ export class StateTree {
 
     // -- History --
     this.insertHistoryStmt = db.prepare(`
-      INSERT INTO node_history (node_id, version, properties, changed_by, namespace)
-      VALUES (@node_id, @version, @properties, @changed_by, @namespace)
+      INSERT INTO node_history (node_id, version, properties, changed_by, namespace, source_agent)
+      VALUES (@node_id, @version, @properties, @changed_by, @namespace, @source_agent)
     `);
 
     // History retention (write-time cap). Shares HISTORY_PRUNE_SQL with the
@@ -306,7 +312,8 @@ export class StateTree {
     // column list because edgeFromRow spreads the row (rn must not leak).
     const rows = this.db.prepare(
       `SELECT id, source_id, predicate, target_id, properties, confidence,
-              created_at, updated_at, version, archived, event_id, namespace
+              created_at, updated_at, version, archived, event_id, namespace,
+              source_agent, task_id
        FROM (
          SELECT e.*, ROW_NUMBER() OVER (
            PARTITION BY
@@ -320,6 +327,127 @@ export class StateTree {
        ) WHERE rn <= ?`
     ).all(...ids, ...ids, this.namespace, ...ids, ...ids, perAnchorDirLimit) as EdgeRow[];
     return rows.map(edgeFromRow);
+  }
+
+  // ─── Multi-Scope Reads (v2 §3.3) ─────────────────────────────
+
+  private isSingleDefaultScope(scopes: readonly string[]): boolean {
+    return scopes.length === 1 && scopes[0] === this.namespace;
+  }
+
+  private scopeWhere(scopes: readonly string[], col: string = 'namespace'): { clause: string; params: string[] } {
+    if (scopes.includes('*')) return { clause: '1=1', params: [] };
+    const placeholders = scopes.map(() => '?').join(',');
+    return { clause: `${col} IN (${placeholders})`, params: [...scopes] };
+  }
+
+  getNodeInScopes(id: string, scopes: readonly string[]): Node | null {
+    if (scopes.length === 0) return null;
+    if (this.isSingleDefaultScope(scopes)) return this.getNode(id);
+    const { clause, params } = this.scopeWhere(scopes);
+    const row = this.db.prepare(`SELECT * FROM nodes WHERE id = ? AND ${clause}`).get(id, ...params) as NodeRow | undefined;
+    return row ? nodeFromRow(row) : null;
+  }
+
+  getNodeByNameInScopes(name: string, scopes: readonly string[]): Node | null {
+    if (scopes.length === 0) return null;
+    if (this.isSingleDefaultScope(scopes)) return this.getNodeByName(name);
+    const { clause, params } = this.scopeWhere(scopes);
+    const rows = this.db.prepare(
+      `SELECT * FROM nodes WHERE name = ? AND ${clause} AND archived = 0`
+    ).all(name, ...params) as NodeRow[];
+    if (rows.length === 0) return null;
+    const resolved = resolveScopedNodes(rows.map(nodeFromRow));
+    return resolved[0] ?? null;
+  }
+
+  getNodesByTypeInScopes(type: string, scopes: readonly string[], limit: number = 100): Node[] {
+    if (scopes.length === 0) return [];
+    if (this.isSingleDefaultScope(scopes)) return this.getNodesByType(type, limit);
+    const { clause, params } = this.scopeWhere(scopes);
+    const rows = this.db.prepare(
+      `SELECT * FROM nodes WHERE type = ? AND ${clause} AND archived = 0 ORDER BY confidence DESC, updated_at DESC LIMIT ?`
+    ).all(type, ...params, limit * Math.max(1, scopes.length)) as NodeRow[];
+    return resolveScopedNodes(rows.map(nodeFromRow)).slice(0, limit);
+  }
+
+  searchAllNodesInScopes(scopes: readonly string[], limit: number = 100): Node[] {
+    if (scopes.length === 0) return [];
+    if (this.isSingleDefaultScope(scopes)) return this.searchAllNodes(limit);
+    const { clause, params } = this.scopeWhere(scopes);
+    const rows = this.db.prepare(
+      `SELECT * FROM nodes WHERE ${clause} AND archived = 0 ORDER BY confidence DESC, updated_at DESC LIMIT ?`
+    ).all(...params, limit * Math.max(1, scopes.length)) as NodeRow[];
+    return resolveScopedNodes(rows.map(nodeFromRow)).slice(0, limit);
+  }
+
+  searchFtsInScopes(query: string, scopes: readonly string[], limit: number = 50): Node[] {
+    if (scopes.length === 0) return [];
+    if (this.isSingleDefaultScope(scopes)) return this.searchFts(query, limit);
+    const { clause, params } = this.scopeWhere(scopes, 'f.namespace');
+    const rows = this.db.prepare(`
+      SELECT n.* FROM nodes_fts f
+      INNER JOIN nodes n ON n.id = f.id
+      WHERE f.nodes_fts MATCH ? AND ${clause}
+        AND n.archived = 0
+      ORDER BY rank
+      LIMIT ?
+    `).all(query, ...params, limit * Math.max(1, scopes.length)) as NodeRow[];
+    return resolveScopedNodes(rows.map(nodeFromRow)).slice(0, limit);
+  }
+
+  getNodesByIdsInScopes(ids: string[], scopes: readonly string[], includeArchived: boolean = false): Node[] {
+    if (ids.length === 0 || scopes.length === 0) return [];
+    if (this.isSingleDefaultScope(scopes)) return this.getNodesByIds(ids, includeArchived);
+    const placeholders = ids.map(() => '?').join(',');
+    const { clause, params } = this.scopeWhere(scopes);
+    const archivedFilter = includeArchived ? '' : ' AND archived = 0';
+    const rows = this.db.prepare(
+      `SELECT * FROM nodes WHERE id IN (${placeholders}) AND ${clause}${archivedFilter}`
+    ).all(...ids, ...params) as NodeRow[];
+    return rows.map(nodeFromRow);
+  }
+
+  getEdgesForNodesInScopes(ids: string[], scopes: readonly string[], perAnchorDirLimit?: number): Edge[] {
+    if (ids.length === 0 || scopes.length === 0) return [];
+    if (this.isSingleDefaultScope(scopes)) return this.getEdgesForNodes(ids, perAnchorDirLimit);
+    const placeholders = ids.map(() => '?').join(',');
+    const { clause, params } = this.scopeWhere(scopes, 'e.namespace');
+
+    if (!perAnchorDirLimit || perAnchorDirLimit <= 0) {
+      const rows = this.db.prepare(
+        `SELECT e.* FROM edges e WHERE ${clause} AND e.archived = 0
+           AND (e.source_id IN (${placeholders}) OR e.target_id IN (${placeholders}))`
+      ).all(...params, ...ids, ...ids) as EdgeRow[];
+      return rows.map(edgeFromRow);
+    }
+
+    const rows = this.db.prepare(
+      `SELECT id, source_id, predicate, target_id, properties, confidence,
+              created_at, updated_at, version, archived, event_id, namespace,
+              source_agent, task_id
+       FROM (
+         SELECT e.*, ROW_NUMBER() OVER (
+           PARTITION BY
+             CASE WHEN e.source_id IN (${placeholders}) THEN e.source_id ELSE e.target_id END,
+             CASE WHEN e.source_id IN (${placeholders}) THEN 0 ELSE 1 END
+           ORDER BY e.confidence DESC, e.updated_at DESC
+         ) AS rn
+         FROM edges e
+         WHERE ${clause} AND e.archived = 0
+           AND (e.source_id IN (${placeholders}) OR e.target_id IN (${placeholders}))
+       ) WHERE rn <= ?`
+    ).all(...ids, ...ids, ...params, ...ids, ...ids, perAnchorDirLimit) as EdgeRow[];
+    return rows.map(edgeFromRow);
+  }
+
+  getNodesByTask(taskId: string, scopes?: readonly string[], limit: number = 100): Node[] {
+    const effective = scopes && scopes.length > 0 ? scopes : [this.namespace];
+    const { clause, params } = this.scopeWhere(effective);
+    const rows = this.db.prepare(
+      `SELECT * FROM nodes WHERE task_id = ? AND ${clause} AND archived = 0 ORDER BY updated_at DESC LIMIT ?`
+    ).all(taskId, ...params, limit) as NodeRow[];
+    return rows.map(nodeFromRow);
   }
 
   // ─── Edge Operations ─────────────────────────────────────────
@@ -346,7 +474,13 @@ export class StateTree {
 
   // ─── Mutation ────────────────────────────────────────────────
 
-  mutate(operations: MutationOp[]): { results: MutationResult[]; event_id: number } {
+  mutate(
+    operations: MutationOp[],
+    attribution?: MutationAttribution,
+  ): { results: MutationResult[]; event_id: number } {
+    const sourceAgent = attribution?.source_agent ?? null;
+    const role = attribution?.role ?? null;
+    const taskId = attribution?.task_id ?? null;
     const stopTimer = startTimer();
     const results: MutationResult[] = [];
     const affectedNodeIds: string[] = [];
@@ -434,6 +568,7 @@ export class StateTree {
                 properties: existing.properties,
                 changed_by: null,
                 namespace: this.namespace,
+                source_agent: sourceAgent,
               });
               historyRowIds.push(histResult.lastInsertRowid);
               this.pruneHistory(existing.id);
@@ -458,6 +593,8 @@ export class StateTree {
                 confidence: mergedConfidence,
                 event_id: null,
                 namespace: this.namespace,
+                source_agent: sourceAgent,
+                task_id: taskId,
               });
 
               const newVersion = existing.version + 1;
@@ -494,6 +631,8 @@ export class StateTree {
               confidence: op.confidence ?? 1.0,
               event_id: null,
               namespace: this.namespace,
+              source_agent: sourceAgent,
+              task_id: taskId,
             });
             results.push({ op: 'create', node_id: id, version: 1 });
             affectedNodeIds.push(id);
@@ -516,6 +655,7 @@ export class StateTree {
               properties: existing.properties,
               changed_by: null,
               namespace: this.namespace,
+              source_agent: sourceAgent,
             });
             historyRowIds.push(histResult.lastInsertRowid);
             this.pruneHistory(existing.id);
@@ -532,6 +672,8 @@ export class StateTree {
               confidence: op.confidence ?? existing.confidence,
               event_id: null,
               namespace: this.namespace,
+              source_agent: sourceAgent,
+              task_id: taskId,
             });
 
             results.push({ op: 'update', node_id: op.node_id, version: existing.version + 1 });
@@ -552,6 +694,7 @@ export class StateTree {
               properties: toDelete.properties,
               changed_by: null,
               namespace: this.namespace,
+              source_agent: sourceAgent,
             });
             historyRowIds.push(histResult.lastInsertRowid);
             this.pruneHistory(toDelete.id);
@@ -574,6 +717,9 @@ export class StateTree {
           ? { operations, auto_merges: autoMerges }
           : { operations },
         state_ref: affectedNodeIds,
+        agent_id: sourceAgent,
+        role,
+        task_id: taskId,
       });
       eventId = event.id;
       // Run unconditionally: a deleted node's id matches 0 rows here, so the
@@ -597,7 +743,13 @@ export class StateTree {
     return { results, event_id: eventId };
   }
 
-  link(operations: LinkOp[]): { results: LinkResult[]; event_id: number } {
+  link(
+    operations: LinkOp[],
+    attribution?: MutationAttribution,
+  ): { results: LinkResult[]; event_id: number } {
+    const sourceAgent = attribution?.source_agent ?? null;
+    const role = attribution?.role ?? null;
+    const taskId = attribution?.task_id ?? null;
     const stopTimer = startTimer();
     const results: LinkResult[] = [];
     const affectedEdgeIds: string[] = [];
@@ -638,6 +790,8 @@ export class StateTree {
                 confidence: op.confidence ?? existing.confidence,
                 event_id: null,
                 namespace: this.namespace,
+                source_agent: sourceAgent,
+                task_id: taskId,
               });
               results.push({ op: 'update', edge_id: existing.id });
               affectedEdgeIds.push(existing.id);
@@ -652,6 +806,8 @@ export class StateTree {
                 confidence: op.confidence ?? 1.0,
                 event_id: null,
                 namespace: this.namespace,
+                source_agent: sourceAgent,
+                task_id: taskId,
               });
               results.push({ op: 'create', edge_id: id });
               affectedEdgeIds.push(id);
@@ -684,6 +840,8 @@ export class StateTree {
               confidence: op.confidence ?? edgeRow.confidence,
               event_id: null,
               namespace: this.namespace,
+              source_agent: sourceAgent,
+              task_id: taskId,
             });
             results.push({ op: 'update', edge_id: edgeRow.id });
             affectedEdgeIds.push(edgeRow.id);
@@ -717,6 +875,9 @@ export class StateTree {
         source: 'agent',
         content: { link_operations: operations },
         state_ref: affectedEdgeIds,
+        agent_id: sourceAgent,
+        role,
+        task_id: taskId,
       });
       eventId = event.id;
       // Unconditional: a deleted edge's id matches 0 rows here.
@@ -770,7 +931,11 @@ export class StateTree {
    *
    * Returns affected edge count and the merged target state.
    */
-  mergeNodes(sourceId: string, targetId: string): {
+  mergeNodes(
+    sourceId: string,
+    targetId: string,
+    attribution?: MutationAttribution,
+  ): {
     target_id: string;
     merged_edges: number;
     dedup_edges: number;
@@ -778,6 +943,9 @@ export class StateTree {
     if (sourceId === targetId) {
       throw new Error('Cannot merge a node into itself');
     }
+    const sourceAgent = attribution?.source_agent ?? null;
+    const role = attribution?.role ?? null;
+    const taskId = attribution?.task_id ?? null;
 
     const source = this.getNodeByIdStmt.get(sourceId, this.namespace) as NodeRow | undefined;
     const target = this.getNodeByIdStmt.get(targetId, this.namespace) as NodeRow | undefined;
@@ -796,6 +964,7 @@ export class StateTree {
         properties: target.properties,
         changed_by: null,
         namespace: this.namespace,
+        source_agent: sourceAgent,
       });
       historyRowId = histResult.lastInsertRowid;
       this.pruneHistory(target.id);
@@ -820,6 +989,8 @@ export class StateTree {
         confidence: target.confidence,
         event_id: null,
         namespace: this.namespace,
+        source_agent: sourceAgent,
+        task_id: taskId,
       });
 
       // 3. Re-point edges from source to target
@@ -890,6 +1061,9 @@ export class StateTree {
           dedup_edges: dedupEdges,
         },
         state_ref: [sourceId, targetId],
+        agent_id: sourceAgent,
+        role,
+        task_id: taskId,
       });
       this.updateNodeEventRefStmt.run(event.id, target.id, this.namespace);
       this.updateHistoryChangedByStmt.run(event.id, historyRowId);

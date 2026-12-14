@@ -7,6 +7,7 @@ export interface TraversalParams {
   direction: 'outgoing' | 'incoming' | 'both';
   depth: number;
   includeArchived?: boolean;
+  scopes?: readonly string[];
 }
 
 export interface TraversalResult {
@@ -33,8 +34,9 @@ export function traverseGraph(
   stateTree: StateTree,
   params: TraversalParams,
 ): TraversalResult {
-  const { from, predicates, direction, depth } = params;
+  const { from, predicates, direction, depth, scopes } = params;
   const maxDepth = Math.min(Math.max(depth, 1), 5);
+  const useScopes = scopes && scopes.length > 0 ? scopes : null;
 
   const visitedNodes = new Set<string>();
   const visitedEdges = new Set<string>();
@@ -43,7 +45,9 @@ export function traverseGraph(
   let depthReached = 0;
 
   // Start with the anchor node
-  const startNode = stateTree.getNode(from) ?? stateTree.getNodeByName(from);
+  const startNode = useScopes
+    ? (stateTree.getNodeInScopes(from, useScopes) ?? stateTree.getNodeByNameInScopes(from, useScopes))
+    : (stateTree.getNode(from) ?? stateTree.getNodeByName(from));
   if (!startNode) {
     return { nodes: [], edges: [], meta: { total_nodes: 0, depth_reached: 0 } };
   }
@@ -62,7 +66,9 @@ export function traverseGraph(
 
     // One batched fetch for the whole level, grouped per node. Sorted by edge
     // id (ULIDs ≈ creation order) for a deterministic per-node order.
-    const levelEdges = stateTree.getEdgesForNodes(levelIds)
+    const levelEdges = (useScopes
+      ? stateTree.getEdgesForNodesInScopes(levelIds, useScopes)
+      : stateTree.getEdgesForNodes(levelIds))
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const bySource = new Map<string, Edge[]>();
     const byTarget = new Map<string, Edge[]>();
@@ -107,7 +113,10 @@ export function traverseGraph(
     // admit them in encounter order (matches the former per-edge getNode).
     if (pendingNeighbors.length > 0) {
       const hydrated = new Map<string, Node>();
-      for (const n of stateTree.getNodesByIds(pendingNeighbors.map(p => p.id), true)) {
+      const fetched = useScopes
+        ? stateTree.getNodesByIdsInScopes(pendingNeighbors.map(p => p.id), useScopes, true)
+        : stateTree.getNodesByIds(pendingNeighbors.map(p => p.id), true);
+      for (const n of fetched) {
         hydrated.set(n.id, n);
       }
       for (const p of pendingNeighbors) {
@@ -163,11 +172,15 @@ export const EXPAND_EDGES_PER_ANCHOR_DIRECTION = 24;
 export function expandNeighborhood(
   stateTree: StateTree,
   anchorIds: string[],
+  scopes?: readonly string[],
 ): { nodes: Node[]; edges: Edge[] } {
   if (anchorIds.length === 0) return { nodes: [], edges: [] };
 
   const anchorSet = new Set(anchorIds);
-  const edges = stateTree.getEdgesForNodes(anchorIds, EXPAND_EDGES_PER_ANCHOR_DIRECTION);
+  const useScopes = scopes && scopes.length > 0 ? scopes : null;
+  const edges = useScopes
+    ? stateTree.getEdgesForNodesInScopes(anchorIds, useScopes, EXPAND_EDGES_PER_ANCHOR_DIRECTION)
+    : stateTree.getEdgesForNodes(anchorIds, EXPAND_EDGES_PER_ANCHOR_DIRECTION);
 
   const neighborIds = new Set<string>();
   for (const e of edges) {
@@ -176,7 +189,9 @@ export function expandNeighborhood(
   }
 
   const nodes = neighborIds.size > 0
-    ? stateTree.getNodesByIds([...neighborIds])
+    ? (useScopes
+      ? stateTree.getNodesByIdsInScopes([...neighborIds], useScopes)
+      : stateTree.getNodesByIds([...neighborIds]))
     : [];
 
   return { nodes, edges };

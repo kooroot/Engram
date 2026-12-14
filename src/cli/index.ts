@@ -124,12 +124,14 @@ export function registerCLICommands(program: Command): void {
 
   program
     .command('doctor')
-    .description('Diagnose Engram installation (build, data dir, embeddings, MCP registration)')
-    .option('--fix', 'Attempt to auto-repair detected issues (e.g. rebuild native modules)')
+    .description('Diagnose Engram installation (build, data dir, embeddings, MCP registration, remote MCP)')
+    .option('--fix', 'Attempt to auto-repair detected issues')
+    .option('--remote', 'Also check Remote Streamable HTTP MCP auth, tokens.yaml, OAuth 2.1, and tunnel tools')
+    .option('--url <url>', 'Remote or local server base URL to probe with --remote (default: ENGRAM_PUBLIC_URL or http://127.0.0.1:3333)')
     .option('--quiet', 'Suppress the banner')
-    .action(async (opts: { fix?: boolean; quiet?: boolean }) => {
+    .action(async (opts: { fix?: boolean; quiet?: boolean; remote?: boolean; url?: string }) => {
       const { runDoctor } = await import('./doctor.js');
-      await runDoctor({ fix: opts.fix, quiet: opts.quiet });
+      await runDoctor({ fix: opts.fix, quiet: opts.quiet, remote: opts.remote, url: opts.url });
     });
 
   // ─── usage ───────────────────────────────────────
@@ -542,37 +544,56 @@ export function registerCLICommands(program: Command): void {
 
   program
     .command('serve')
-    .description('Start REST API server')
+    .description('Start Engram v2 HTTP server (Remote Streamable HTTP MCP /mcp + OAuth 2.1 + REST API)')
     .option('-p, --port <port>', 'Port number', '3333')
     .option('--host <host>', 'Host to bind', '127.0.0.1')
+    .option('--tokens <path>', 'Path to tokens.yaml for per-agent auth & OAuth clients')
+    .option('--public-url <url>', 'Public HTTPS origin advertised in OAuth 2.1 metadata')
+    .option('--stateless', 'Force stateless Streamable HTTP MCP mode', false)
     .action(async (opts) => {
-      const { serve } = await import('@hono/node-server');
       const { createApp } = await import('../api/index.js');
       const core = createEngramCore(ns() ? { namespace: ns()! } : {});
-      const app = createApp(core);
-      const port = parseInt(opts.port);
-
-      const server = serve({ fetch: app.fetch, port, hostname: opts.host }, () => {
-        console.log(`Engram REST API listening on http://${opts.host}:${port}`);
-        console.log(`  namespace (default): ${core.config.namespace}`);
-        console.log(`  GET  /api/status`);
-        console.log(`  GET  /api/namespaces`);
-        console.log(`  GET  /api/nodes`);
-        console.log(`  GET  /api/nodes/:id`);
-        console.log(`  GET  /api/edges/:nodeId`);
-        console.log(`  GET  /api/search?q=...`);
-        console.log(`  GET  /api/events`);
-        console.log(`  POST /api/context`);
-        console.log(`  GET  /api/history/:nodeId`);
-        console.log(`  (all endpoints accept ?namespace=xyz or X-Engram-Namespace header)`);
+      const app = createApp(core, {
+        tokensFile: opts.tokens,
+        publicUrl: opts.publicUrl,
+        mcpStateless: Boolean(opts.stateless),
       });
+      const port = parseInt(opts.port, 10);
 
-      const shutdown = async () => {
-        server.close();
-        await core.closeAsync();
-        process.exit(0);
+      const logBanner = () => {
+        console.log(`Engram v2 server listening on http://${opts.host}:${port}`);
+        console.log(`  namespace (default): ${core.config.namespace}`);
+        console.log(`  MCP  POST/GET/DELETE /mcp  (Streamable HTTP)`);
+        console.log(`  Auth GET  /.well-known/oauth-authorization-server`);
+        console.log(`  REST GET  /api/health, /api/status, /api/usage, /api/nodes, /api/search, /api/events`);
+        console.log(`  REST POST /api/context, /api/brief, /api/mutate, /api/link, /api/log, /api/handoff, /api/pin-rule`);
+        console.log(`  (all endpoints accept ?namespace=xyz or X-Engram-Namespace header)`);
       };
-      process.on('SIGINT', shutdown);
-      process.on('SIGTERM', shutdown);
+
+      const bunGlobal = (globalThis as {
+        Bun?: { serve: (o: { fetch: typeof app.fetch; port: number; hostname: string }) => { stop: () => void } };
+      }).Bun;
+
+      if (bunGlobal?.serve) {
+        const server = bunGlobal.serve({ fetch: app.fetch, port, hostname: opts.host });
+        logBanner();
+        const shutdown = async () => {
+          server.stop();
+          await core.closeAsync();
+          process.exit(0);
+        };
+        process.on('SIGINT', shutdown);
+        process.on('SIGTERM', shutdown);
+      } else {
+        const { serve } = await import('@hono/node-server');
+        const server = serve({ fetch: app.fetch, port, hostname: opts.host }, logBanner);
+        const shutdown = async () => {
+          server.close();
+          await core.closeAsync();
+          process.exit(0);
+        };
+        process.on('SIGINT', shutdown);
+        process.on('SIGTERM', shutdown);
+      }
     });
 }

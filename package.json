@@ -1,10 +1,40 @@
 {
   "name": "@kooroot/engram",
-  "version": "0.5.4",
-  "description": "AI-native persistent memory for agents — knowledge graph, not files, not RAG. MCP server + CLI + REST.",
+  "version": "2.0.0",
+  "description": "AI-native persistent multi-agent memory hub — knowledge graph, Remote Streamable HTTP MCP, Effect v4 service layer, CLI + REST.",
   "type": "module",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "main": "dist/public.js",
+  "types": "dist/public.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/public.d.ts",
+      "import": "./dist/public.js"
+    },
+    "./effect": {
+      "types": "./dist/effect/index.d.ts",
+      "import": "./dist/effect/index.js"
+    },
+    "./policy": {
+      "types": "./dist/policy/index.d.ts",
+      "import": "./dist/policy/index.js"
+    },
+    "./auth": {
+      "types": "./dist/auth/tokens.d.ts",
+      "import": "./dist/auth/tokens.js"
+    },
+    "./api": {
+      "types": "./dist/api/index.d.ts",
+      "import": "./dist/api/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./db": {
+      "types": "./dist/db/index.d.ts",
+      "import": "./dist/db/index.js"
+    }
+  },
   "bin": {
     "engram": "dist/index.js"
   },
@@ -15,13 +45,13 @@
   ],
   "scripts": {
     "build": "tsc && cp -r src/db/migrations dist/db/",
-    "dev": "tsx src/index.ts",
-    "start": "node dist/index.js",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "dev": "bun src/index.ts",
+    "start": "bun dist/index.js",
+    "test": "bun test",
+    "test:watch": "bun test --watch",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "bun run typecheck && bun run test && bun run build",
-    "bench": "tsx scripts/bench-perf.ts"
+    "bench": "bun scripts/bench-perf.ts"
   },
   "keywords": [
     "mcp",
@@ -49,25 +79,27 @@
     "access": "public"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0",
+    "bun": ">=1.2.0"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.90.0",
     "@clack/prompts": "^1.2.0",
     "@hono/node-server": "^1.19.13",
-    "@modelcontextprotocol/sdk": "^1.12.1",
-    "better-sqlite3": "^11.8.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "chalk": "^5.6.2",
     "commander": "^14.0.3",
+    "effect": "^4.2.1",
     "hono": "^4.12.12",
     "ink": "^7.0.0",
     "react": "^19.2.5",
     "sqlite-vec": "^0.1.9",
     "ulid": "^2.3.0",
+    "yaml": "^2.8.0",
     "zod": "^3.24.4"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.13",
+    "@types/bun": "^1.4.5",
     "@types/node": "^25.6.0",
     "@types/react": "^19.2.14",
     "tsx": "^4.19.4",
@@ -75,7 +107,6 @@
     "vitest": "^3.1.2"
   },
   "trustedDependencies": [
-    "better-sqlite3",
     "sqlite-vec"
   ]
 }

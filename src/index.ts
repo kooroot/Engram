@@ -1,14 +1,10 @@
 #!/usr/bin/env node
 
-import { createRequire } from 'node:module';
 import { Command } from 'commander';
-
-// L5: Read version from package.json instead of hardcoding
-const require = createRequire(import.meta.url);
-const pkg = require('../package.json') as { version: string };
+import { ENGRAM_VERSION } from './version.js';
 
 const program = new Command('engram')
-  .version(pkg.version)
+  .version(ENGRAM_VERSION)
   .description('AI-native persistent memory system');
 
 // H3: Shared MCP startup function — single source of truth

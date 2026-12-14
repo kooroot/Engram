@@ -10,6 +10,9 @@ export interface Node {
   version: number;
   archived: boolean;
   event_id: number | null;
+  namespace?: string;
+  source_agent?: string | null;
+  task_id?: string | null;
 }
 
 export interface Edge {
@@ -24,6 +27,9 @@ export interface Edge {
   version: number;
   archived: boolean;
   event_id: number | null;
+  namespace?: string;
+  source_agent?: string | null;
+  task_id?: string | null;
 }
 
 export interface Triplet {
@@ -46,6 +52,9 @@ export interface NodeRow {
   version: number;
   archived: number;
   event_id: number | null;
+  namespace?: string;
+  source_agent?: string | null;
+  task_id?: string | null;
 }
 
 /** Raw row from SQLite */
@@ -61,6 +70,9 @@ export interface EdgeRow {
   version: number;
   archived: number;
   event_id: number | null;
+  namespace?: string;
+  source_agent?: string | null;
+  task_id?: string | null;
 }
 
 function safeParseJson(str: string): Record<string, unknown> {

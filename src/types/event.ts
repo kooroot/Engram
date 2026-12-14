@@ -10,6 +10,10 @@ export interface Event {
   content: Record<string, unknown>;
   state_ref: string[] | null;
   checksum: string | null;
+  namespace?: string;
+  agent_id?: string | null;
+  role?: string | null;
+  task_id?: string | null;
 }
 
 /** Raw row from SQLite */
@@ -22,6 +26,10 @@ export interface EventRow {
   content: string;
   state_ref: string | null;
   checksum: string | null;
+  namespace?: string;
+  agent_id?: string | null;
+  role?: string | null;
+  task_id?: string | null;
 }
 
 function safeParseJson(str: string): Record<string, unknown> {

@@ -14,6 +14,7 @@ interface CachedContext {
   key: string;
   result: string;
   nodeIds: Set<string>;
+  scopes: Set<string>;
   cachedAt: number;
 }
 
@@ -55,7 +56,7 @@ export class EngineCache {
     return cached.result;
   }
 
-  setContext(key: string, result: string, nodeIds: string[]): void {
+  setContext(key: string, result: string, nodeIds: string[], scopes: readonly string[] = []): void {
     // LRU eviction
     if (this.contextCache.size >= this.config.contextCacheSize) {
       const oldestKey = this.contextCache.keys().next().value;
@@ -66,6 +67,7 @@ export class EngineCache {
       key,
       result,
       nodeIds: new Set(nodeIds),
+      scopes: new Set(scopes),
       cachedAt: Date.now(),
     });
   }
@@ -75,6 +77,17 @@ export class EngineCache {
   invalidateNode(id: string): void {
     for (const [key, entry] of this.contextCache) {
       if (entry.nodeIds.has(id)) {
+        this.contextCache.delete(key);
+      }
+    }
+  }
+
+  /** Drop any cached context that read from this namespace/scope. Ensures
+   *  newly created nodes (not yet in any cached entry's nodeIds) are visible
+   *  immediately on subsequent multi-scope or remote MCP reads. */
+  invalidateNamespace(namespace: string): void {
+    for (const [key, entry] of this.contextCache) {
+      if (entry.scopes.size === 0 || entry.scopes.has(namespace) || entry.scopes.has('*')) {
         this.contextCache.delete(key);
       }
     }

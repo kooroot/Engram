@@ -2,7 +2,7 @@
  * Shared service layer — used by both CLI and REST API (and indirectly by MCP server).
  * Wraps core classes with query operations for human-facing interfaces.
  */
-import type Database from 'better-sqlite3';
+import type { DbAdapter, DbStatement } from './db/driver.js';
 import { createRequire } from 'node:module';
 import type { Config, ConfigOverrides } from './config/index.js';
 import { loadConfig } from './config/index.js';
@@ -11,12 +11,23 @@ import { EventLog } from './db/event-log.js';
 import { StateTree } from './db/state-tree.js';
 import { VectorStore } from './db/vector-store.js';
 import { UsageLog } from './db/usage-log.js';
+import { IdempotencyStore } from './db/idempotency.js';
+import { HandoffStore } from './db/handoffs.js';
 import { EngineCache } from './engine/cache.js';
 import { getStateStats, runMaintenance, runHistoryCompaction, type MaintenanceReport } from './engine/maintenance.js';
 import { runDedupPass, cosineSimilarity, type DedupPassReport, type Tier2Options } from './engine/dedup-scan.js';
 import { expandNeighborhood } from './engine/graph-traversal.js';
-import { buildContext, CONTEXT_MAX_PER_TYPE } from './engine/context-builder.js';
-import type { Node, Edge, Event, EventType } from './types/index.js';
+import { buildContext, buildContextBrief, CONTEXT_MAX_PER_TYPE } from './engine/context-builder.js';
+import { buildHierarchyScopes, normalizeReadScopes, resolveScopedNodes } from './engine/scopes.js';
+import type {
+  Node,
+  Edge,
+  Event,
+  EventType,
+  MutationAttribution,
+  TaskHandoff,
+  HandoffStatus,
+} from './types/index.js';
 import type { EmbeddingProvider } from './embeddings/index.js';
 import { OpenAIEmbeddingProvider } from './embeddings/openai.js';
 import { LocalEmbeddingProvider } from './embeddings/local.js';
@@ -41,7 +52,7 @@ function resolveNode(core: EngramCore, idOrName: string): Node | null {
  * (another connection holding the WAL) or a non-WAL db is non-fatal. Mirrors the
  * pattern already used in cli/backup.ts.
  */
-function checkpointWal(db: Database.Database): void {
+function checkpointWal(db: DbAdapter): void {
   try {
     db.pragma('wal_checkpoint(TRUNCATE)');
   } catch {
@@ -52,10 +63,10 @@ function checkpointWal(db: Database.Database): void {
 /** Build a Tier 2 embedding lookup scoped to a namespace. Reads from vecDb
  *  (embeddings metadata + vec_embeddings vector blob live in the same file). */
 function makeEmbeddingLookup(
-  vecDb: Database.Database,
+  vecDb: DbAdapter,
   namespace: string,
 ): (nodeId: string) => Float32Array | null {
-  let stmt: Database.Statement | null = null;
+  let stmt: DbStatement | null = null;
   try {
     stmt = vecDb.prepare(
       "SELECT v.embedding FROM vec_embeddings v " +
@@ -209,25 +220,35 @@ export function mergeNodes(
   core: EngramCore,
   source: string,
   target: string,
+  attribution?: MutationAttribution,
 ): { target_id: string; merged_edges: number; dedup_edges: number } {
   const srcNode = resolveNode(core, source);
   const tgtNode = resolveNode(core, target);
   if (!srcNode) throw new Error(`Source not found: ${source}`);
   if (!tgtNode) throw new Error(`Target not found: ${target}`);
-  return core.stateTree.mergeNodes(srcNode.id, tgtNode.id);
+  return core.stateTree.mergeNodes(srcNode.id, tgtNode.id, attribution);
 }
 
 export interface EngramCore {
   config: Config;
   mainDb: DatabaseConnection;
   vecDb: DatabaseConnection;
-  db: Database.Database;
+  db: DbAdapter;
   eventLog: EventLog;
   stateTree: StateTree;
   vectorStore: VectorStore;
   cache: EngineCache;
   embeddingProvider: EmbeddingProvider | null;
   usageLog: UsageLog;
+  idempotencyStore: IdempotencyStore;
+  handoffStore: HandoffStore;
+  /**
+   * Return a lightweight namespace-scoped view sharing the SAME SQLite
+   * connections, cache, embedding provider, usage log, idempotency store, and
+   * handoff store. Avoids opening duplicate DB file descriptors per namespace
+   * on multi-agent Remote MCP servers.
+   */
+  forNamespace(namespace: string): EngramCore;
   /** Synchronous close — does NOT wait for pending async callbacks */
   close(): void;
   /** Wait for all pending async callbacks (auto-embeds) then close */
@@ -317,34 +338,38 @@ export function createEngramCore(
   const vectorStore = new VectorStore(vecDb.db, dim, ns);
   const cache = new EngineCache(config.cache);
   const usageLog = new UsageLog(mainDb.db);
+  const idempotencyStore = new IdempotencyStore(mainDb.db);
+  const handoffStore = new HandoffStore(mainDb.db);
 
   // Enable sqlite-vec (single source of truth; removed duplication from server.ts)
+  let vecLoaded = false;
   try {
     const require = createRequire(import.meta.url);
     const sqliteVec = require('sqlite-vec') as { load: (db: any) => void };
-    vectorStore.enableVec(sqliteVec.load);
+    vecLoaded = vectorStore.enableVec(sqliteVec.load);
   } catch {
     // sqlite-vec not available — vector search disabled, graph queries still work
   }
 
-  if (embeddingProvider && vectorStore.isVecEnabled && !options.disableAutoEmbed) {
-    stateTree.onMutate(async (nodeIds) => {
+  function wireAutoEmbed(
+    targetStateTree: StateTree,
+    targetVectorStore: VectorStore,
+    targetNs: string,
+  ): void {
+    if (!embeddingProvider || !targetVectorStore.isVecEnabled || options.disableAutoEmbed) {
+      return;
+    }
+    targetStateTree.onMutate(async (nodeIds) => {
       // M6: batch embedding requests — one API call per mutation instead of N
       // M7: skip archived/deleted nodes to avoid wasted API calls
       const pending: Array<{ nodeId: string; text: string }> = [];
       for (const nodeId of nodeIds) {
-        const node = stateTree.getNode(nodeId);
+        const node = targetStateTree.getNode(nodeId);
         if (!node || node.archived) continue;
         const text = buildNodeEmbedText(node);
         // Skip re-embedding when the embed-input is byte-identical to the live
-        // stored vector's text. link() fires this callback for BOTH edge
-        // endpoints, and confidence-only / summary-stable updates don't change
-        // the embed-input — re-embedding them is a wasted API call + DELETE +
-        // INSERT producing an identical vector. Leaving the existing vector
-        // also keeps Tier 2's getEmb() lookup intact. getStoredEmbedText returns
-        // null when no live vector backs the text, so first-creates and
-        // self-heal (missing-vector) cases still embed.
-        if (vectorStore.getStoredEmbedText('node', nodeId) === text) continue;
+        // stored vector's text.
+        if (targetVectorStore.getStoredEmbedText('node', nodeId) === text) continue;
         pending.push({ nodeId, text });
       }
       if (pending.length === 0) return;
@@ -353,49 +378,39 @@ export function createEngramCore(
         const embeddings = await embeddingProvider.embedBatch(pending.map(p => p.text));
         for (let i = 0; i < pending.length; i++) {
           const p = pending[i];
-          vectorStore.removeBySource('node', p.nodeId);
-          vectorStore.store({
+          targetVectorStore.removeBySource('node', p.nodeId);
+          targetVectorStore.store({
             source_type: 'node',
             source_id: p.nodeId,
             text: p.text,
             embedding: embeddings[i],
           });
-          metrics.embeddings.inc({ namespace: safeNamespaceLabel(ns) });
+          metrics.embeddings.inc({ namespace: safeNamespaceLabel(targetNs) });
         }
 
         // ── Post-hoc Tier 2 semantic dedup ──
-        // Opt-in: only runs when config.dedup.semanticAutoMerge is true.
-        // For each node we just embedded, ask the vector index for its
-        // nearest same-source-type neighbors. Filter by entity type (so
-        // 'concept' doesn't merge into 'preference'), verify cosine ≥
-        // threshold against the stored vector (the L2 distance returned
-        // by sqlite-vec is monotonic w.r.t. cosine on normalized vectors
-        // but we compute cosine explicitly so normalization isn't assumed),
-        // and if it clears, mergeNodes() to consolidate. This is eventual-
-        // consistency — mutate() has already returned by the time we run.
         if (config.dedup.semanticAutoMerge) {
-          const getEmb = makeEmbeddingLookup(vecDb.db, ns);
+          const getEmb = makeEmbeddingLookup(vecDb.db, targetNs);
           const threshold = config.dedup.semanticThreshold;
           for (const p of pending) {
-            const myNode = stateTree.getNode(p.nodeId);
+            const myNode = targetStateTree.getNode(p.nodeId);
             if (!myNode || myNode.archived) continue;
             const myEmb = getEmb(p.nodeId);
             if (!myEmb) continue;
-            const candidates = vectorStore.search({
+            const candidates = targetVectorStore.search({
               embedding: myEmb,
               sourceType: 'node',
               limit: 5,
             });
             for (const cand of candidates) {
               if (cand.source_id === p.nodeId) continue;
-              const other = stateTree.getNode(cand.source_id);
+              const other = targetStateTree.getNode(cand.source_id);
               if (!other || other.archived || other.type !== myNode.type) continue;
               const otherEmb = getEmb(other.id);
               if (!otherEmb) continue;
               const cos = cosineSimilarity(myEmb, otherEmb);
               if (cos < threshold) continue;
 
-              // Canonical: higher confidence wins; tiebreak on older created_at.
               const pickOther =
                 other.confidence > myNode.confidence
                 || (other.confidence === myNode.confidence
@@ -403,27 +418,27 @@ export function createEngramCore(
               const keep = pickOther ? other : myNode;
               const discard = keep.id === other.id ? myNode : other;
               try {
-                stateTree.mergeNodes(discard.id, keep.id);
+                targetStateTree.mergeNodes(discard.id, keep.id);
                 log.info('post-hoc Tier 2 semantic merge', {
-                  namespace: ns,
+                  namespace: targetNs,
                   discarded: discard.id,
                   kept: keep.id,
                   cosine: cos,
                 });
               } catch (err) {
                 log.warn('post-hoc Tier 2 merge failed', {
-                  namespace: ns,
+                  namespace: targetNs,
                   error: String(err),
                 });
               }
-              break; // one merge per just-inserted node per callback pass
+              break;
             }
           }
         }
       } catch (err) {
-        metrics.embeddingFailures.inc({ namespace: safeNamespaceLabel(ns) }, pending.length);
+        metrics.embeddingFailures.inc({ namespace: safeNamespaceLabel(targetNs) }, pending.length);
         log.warn('auto-embed batch failed', {
-          namespace: ns,
+          namespace: targetNs,
           count: pending.length,
           error: String(err),
         });
@@ -431,7 +446,12 @@ export function createEngramCore(
     });
   }
 
-  return {
+  wireAutoEmbed(stateTree, vectorStore, ns);
+
+  const scopedViews = new Map<string, EngramCore>();
+  const SCOPED_VIEW_MAX = 64;
+
+  const rootCore: EngramCore = {
     config,
     mainDb,
     vecDb,
@@ -442,6 +462,55 @@ export function createEngramCore(
     cache,
     embeddingProvider,
     usageLog,
+    idempotencyStore,
+    handoffStore,
+    forNamespace(targetNs: string): EngramCore {
+      if (!targetNs || targetNs === ns) return rootCore;
+      const existing = scopedViews.get(targetNs);
+      if (existing) {
+        scopedViews.delete(targetNs);
+        scopedViews.set(targetNs, existing);
+        return existing;
+      }
+      if (scopedViews.size >= SCOPED_VIEW_MAX) {
+        const oldestKey = scopedViews.keys().next().value;
+        if (oldestKey) scopedViews.delete(oldestKey);
+      }
+      const scopedEventLog = new EventLog(mainDb.db, targetNs);
+      const scopedStateTree = new StateTree(
+        mainDb.db,
+        scopedEventLog,
+        targetNs,
+        config.maintenance.historyKeepVersions,
+      );
+      const scopedVectorStore = new VectorStore(vecDb.db, dim, targetNs);
+      if (vecLoaded) scopedVectorStore.attachExistingVec();
+      wireAutoEmbed(scopedStateTree, scopedVectorStore, targetNs);
+
+      const view: EngramCore = {
+        config: { ...config, namespace: targetNs },
+        mainDb,
+        vecDb,
+        db: mainDb.db,
+        eventLog: scopedEventLog,
+        stateTree: scopedStateTree,
+        vectorStore: scopedVectorStore,
+        cache,
+        embeddingProvider,
+        usageLog,
+        idempotencyStore,
+        handoffStore,
+        forNamespace: (nextNs) => rootCore.forNamespace(nextNs),
+        close() {
+          // Shared connection owned by rootCore
+        },
+        async closeAsync() {
+          await scopedStateTree.drainCallbacks();
+        },
+      };
+      scopedViews.set(targetNs, view);
+      return view;
+    },
     close() {
       checkpointWal(mainDb.db);
       checkpointWal(vecDb.db);
@@ -450,12 +519,17 @@ export function createEngramCore(
     },
     async closeAsync() {
       await stateTree.drainCallbacks();
+      for (const view of scopedViews.values()) {
+        await view.stateTree.drainCallbacks();
+      }
       checkpointWal(mainDb.db);
       checkpointWal(vecDb.db);
       mainDb.close();
       vecDb.close();
     },
   };
+
+  return rootCore;
 }
 
 // ─── Status ──────────────────────────────────────────────
@@ -710,30 +784,40 @@ export async function getContext(
     entities?: string[];
     maxTokens?: number;
     strategy?: ContextStrategy;
+    readScopes?: readonly string[];
   },
 ): Promise<string> {
   const strategy: ContextStrategy = opts.strategy ?? 'hybrid';
+  const scopes = normalizeReadScopes(core.config.namespace, opts.readScopes);
+  const isMultiScope = scopes.length > 1 || scopes[0] !== core.config.namespace;
   const stopTimer = startTimer();
   metrics.contextRequests.inc({ namespace: safeNamespaceLabel(core.config.namespace), strategy });
   const allNodes = new Map<string, Node>();
   const allEdges = new Map<string, Edge>();
 
-  // Candidate gathering — accumulate anchor nodes from every active strategy,
-  // then expand ONCE (below). Previously each candidate was expanded inline via
-  // a per-node depth-1 traversal (an N+1 hot spot); now expansion is batched.
+  // Always include pinned global rules when reading across scopes including 'global'
+  if (isMultiScope && (scopes.includes('global') || scopes.includes('*'))) {
+    for (const rule of core.stateTree.getNodesByTypeInScopes('rule', ['global'], 20)) {
+      allNodes.set(rule.id, rule);
+    }
+  }
 
   // Direct entity resolution
   if (opts.entities) {
     for (const entity of opts.entities) {
-      const node = core.stateTree.getNode(entity)
-        ?? core.stateTree.getNodeByName(entity);
+      const node = isMultiScope
+        ? (core.stateTree.getNodeInScopes(entity, scopes) ?? core.stateTree.getNodeByNameInScopes(entity, scopes))
+        : (core.stateTree.getNode(entity) ?? core.stateTree.getNodeByName(entity));
       if (node) allNodes.set(node.id, node);
     }
   }
 
   // Graph keyword search
   if (opts.topic && (strategy === 'graph' || strategy === 'hybrid')) {
-    for (const node of searchNodes(core, opts.topic, 20)) {
+    const keywordMatches = isMultiScope
+      ? searchNodesInScopes(core, opts.topic, scopes, 20)
+      : searchNodes(core, opts.topic, 20);
+    for (const node of keywordMatches) {
       allNodes.set(node.id, node);
     }
   }
@@ -741,7 +825,10 @@ export async function getContext(
   // Semantic vector search
   if (opts.topic && (strategy === 'semantic' || strategy === 'hybrid')) {
     try {
-      for (const node of await semanticSearch(core, opts.topic, 10)) {
+      const vecMatches = isMultiScope
+        ? await semanticSearchInScopes(core, opts.topic, scopes, 10)
+        : await semanticSearch(core, opts.topic, 10);
+      for (const node of vecMatches) {
         allNodes.set(node.id, node);
       }
     } catch {
@@ -754,22 +841,229 @@ export async function getContext(
     return 'No relevant context found.';
   }
 
-  // Single batched depth-1 expansion over all candidates (replaces the former
-  // per-candidate traverseGraph N+1; dedups shared neighbors for free).
-  const { nodes: neighbors, edges } = expandNeighborhood(core.stateTree, [...allNodes.keys()]);
+  const { nodes: neighbors, edges } = expandNeighborhood(
+    core.stateTree,
+    [...allNodes.keys()],
+    isMultiScope ? scopes : undefined,
+  );
   for (const n of neighbors) if (!allNodes.has(n.id)) allNodes.set(n.id, n);
   for (const e of edges) allEdges.set(e.id, e);
 
+  const resolvedNodes = isMultiScope ? resolveScopedNodes([...allNodes.values()]) : [...allNodes.values()];
   const out = buildContext(
-    [...allNodes.values()],
+    resolvedNodes,
     [...allEdges.values()],
-    // Cap per-type injection so a project with many near-duplicate decisions
-    // can't dominate the SessionStart/UserPromptSubmit recall block — keep the
-    // top-N highest-confidence of each type for a diverse, bounded context.
     { maxTokens: opts.maxTokens ?? 2000, maxPerType: CONTEXT_MAX_PER_TYPE },
   );
   metrics.contextDuration.observe({ namespace: safeNamespaceLabel(core.config.namespace), strategy }, stopTimer());
   return out;
+}
+
+export function searchNodesInScopes(
+  core: EngramCore,
+  query: string,
+  scopes: readonly string[],
+  limit: number = 20,
+): Node[] {
+  const sanitized = sanitizeFtsQuery(query);
+  if (!sanitized) return [];
+  try {
+    return core.stateTree.searchFtsInScopes(sanitized, scopes, limit);
+  } catch {
+    const keywords = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const allActive = core.stateTree.searchAllNodesInScopes(scopes, 500);
+    const results: Node[] = [];
+    for (const node of allActive) {
+      const hay = [
+        node.name, node.type, node.summary ?? '', JSON.stringify(node.properties),
+      ].join(' ').toLowerCase();
+      if (keywords.some(kw => hay.includes(kw))) results.push(node);
+    }
+    return results.slice(0, limit);
+  }
+}
+
+export async function semanticSearchInScopes(
+  core: EngramCore,
+  query: string,
+  scopes: readonly string[],
+  limit: number = 5,
+): Promise<Node[]> {
+  if (!core.embeddingProvider || !core.vectorStore.isVecEnabled) return [];
+  const embedding = await core.embeddingProvider.embed(query);
+  const vecResults = core.vectorStore.search({
+    embedding,
+    limit,
+    sourceType: 'node',
+    namespaces: scopes,
+  });
+  const nodes: Node[] = [];
+  for (const r of vecResults) {
+    const node = core.stateTree.getNodeInScopes(r.source_id, scopes);
+    if (node && !node.archived) nodes.push(node);
+  }
+  return resolveScopedNodes(nodes);
+}
+
+// ─── v2 Multi-Agent Operations (Brief / Handoff / Pin Rule) ───
+
+export interface ContextBriefOptions {
+  project?: string;
+  taskId?: string;
+  maxTokens?: number;
+  readScopes?: readonly string[];
+}
+
+export function getContextBrief(core: EngramCore, opts: ContextBriefOptions = {}): string {
+  const scopes = opts.readScopes && opts.readScopes.length > 0
+    ? normalizeReadScopes(core.config.namespace, opts.readScopes)
+    : buildHierarchyScopes({ project: opts.project, fallbackNamespace: core.config.namespace });
+
+  const hasGlobal = scopes.includes('global') || scopes.includes('*');
+  const rules = hasGlobal
+    ? core.stateTree.getNodesByTypeInScopes('rule', ['global'], 20)
+    : core.stateTree.getNodesByTypeInScopes('rule', scopes, 20);
+  const preferences = hasGlobal
+    ? core.stateTree.getNodesByTypeInScopes('preference', ['global'], 12)
+    : core.stateTree.getNodesByTypeInScopes('preference', scopes, 12);
+
+  const nonGlobalScopes = scopes.filter(s => s !== 'global');
+  const projectScopes = nonGlobalScopes.length > 0 ? nonGlobalScopes : scopes;
+
+  const projectNodeMap = new Map<string, Node>();
+  for (const t of ['project', 'decision', 'insight', 'fact']) {
+    for (const n of core.stateTree.getNodesByTypeInScopes(t, projectScopes, 8)) {
+      projectNodeMap.set(n.id, n);
+    }
+  }
+  if (opts.taskId) {
+    for (const n of core.stateTree.getNodesByTask(opts.taskId, scopes, 10)) {
+      projectNodeMap.set(n.id, n);
+    }
+  }
+
+  const latestHandoff: TaskHandoff | null = opts.taskId
+    ? core.handoffStore.getLatest(opts.taskId, scopes)
+    : (core.handoffStore.listRecent(projectScopes, 1)[0] ?? null);
+
+  return buildContextBrief({
+    project: opts.project,
+    taskId: opts.taskId,
+    scopes,
+    rules,
+    preferences,
+    projectNodes: resolveScopedNodes([...projectNodeMap.values()]),
+    latestHandoff,
+    maxTokens: opts.maxTokens ?? 1500,
+  });
+}
+
+export interface PinRuleInput {
+  name: string;
+  summary: string;
+  scope?: string;
+  properties?: Record<string, unknown>;
+  attribution?: MutationAttribution;
+}
+
+export function pinRule(
+  core: EngramCore,
+  input: PinRuleInput,
+): { node_id: string; scope: string; version: number; event_id: number } {
+  const scope = input.scope ?? 'global';
+  const scopedCore = core.forNamespace(scope);
+  const mergedProps = {
+    ...(input.properties ?? {}),
+    pinned: true,
+    decay_exempt: true,
+  };
+  const existing = scopedCore.stateTree.getNodeByNameAndType(input.name, 'rule');
+  if (existing) {
+    const res = scopedCore.stateTree.mutate(
+      [{
+        op: 'update',
+        node_id: existing.id,
+        set: mergedProps,
+        summary: input.summary,
+        confidence: 1.0,
+      }],
+      input.attribution,
+    );
+    core.cache.invalidateNode(existing.id);
+    core.cache.invalidateNamespace(scope);
+    return {
+      node_id: existing.id,
+      scope,
+      version: res.results[0]!.version,
+      event_id: res.event_id,
+    };
+  }
+
+  const res = scopedCore.stateTree.mutate(
+    [{
+      op: 'create',
+      type: 'rule',
+      name: input.name,
+      summary: input.summary,
+      properties: mergedProps,
+      confidence: 1.0,
+    }],
+    input.attribution,
+  );
+  const nodeId = res.results[0]!.node_id;
+  core.cache.invalidateNode(nodeId);
+  core.cache.invalidateNamespace(scope);
+  return {
+    node_id: nodeId,
+    scope,
+    version: res.results[0]!.version,
+    event_id: res.event_id,
+  };
+}
+
+export interface WriteHandoffServiceInput {
+  task_id: string;
+  namespace?: string;
+  from_agent: string;
+  from_role?: string | null;
+  to_role?: string | null;
+  status?: HandoffStatus;
+  summary: string;
+  artifacts?: unknown[];
+  open_issues?: unknown[];
+}
+
+export function writeHandoff(core: EngramCore, input: WriteHandoffServiceInput): TaskHandoff {
+  const ns = input.namespace ?? core.config.namespace;
+  const scopedCore = core.forNamespace(ns);
+  const packet = core.handoffStore.write({
+    task_id: input.task_id,
+    namespace: ns,
+    from_agent: input.from_agent,
+    from_role: input.from_role,
+    to_role: input.to_role,
+    status: input.status ?? 'handoff',
+    summary: input.summary,
+    artifacts: input.artifacts ?? [],
+    open_issues: input.open_issues ?? [],
+  });
+  scopedCore.eventLog.append({
+    type: 'action',
+    source: 'agent',
+    content: {
+      operation: 'engram_handoff_pack',
+      handoff_id: packet.id,
+      task_id: packet.task_id,
+      status: packet.status,
+      to_role: packet.to_role,
+      summary: packet.summary,
+    },
+    agent_id: input.from_agent,
+    role: input.from_role ?? null,
+    task_id: input.task_id,
+  });
+  core.cache.invalidateNamespace(ns);
+  return packet;
 }
 
 // ─── Maintenance ─────────────────────────────────────────

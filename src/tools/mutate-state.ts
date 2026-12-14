@@ -4,12 +4,15 @@ import type { StateTree } from '../db/state-tree.js';
 import type { EngineCache } from '../engine/cache.js';
 import type { MutationOp } from '../types/index.js';
 import { detectDuplicates } from '../engine/conflict-resolver.js';
+import { authorizeCaller } from '../policy/index.js';
 import { propertiesSchema } from './schemas.js';
+import {
+  extractAttribution,
+  formatToolError,
+  resolveWriteCore,
+  type ToolRuntimeContext,
+} from './context.js';
 
-// `.passthrough()` so MCP clients (e.g. Gemini CLI) that include extra
-// fields in the operation object don't get rejected with
-// `additionalProperties` validation errors. Extras are silently dropped
-// at type-cast time inside the handler.
 const createOp = z.object({
   op: z.literal('create'),
   type: z.string().max(64).describe('Node type (person, project, concept, rule, fact)'),
@@ -36,27 +39,101 @@ const deleteOp = z.object({
 
 const opSchema = z.union([createOp, updateOp, deleteOp]);
 
+const mutateInputSchema = {
+  operations: z.array(opSchema).max(50).optional()
+    .describe('Array of mutation operations (max 50). When omitted, a flat single op may be passed at the top level.'),
+  op: z.enum(['create', 'update', 'delete']).optional()
+    .describe('(flat single-op) Mutation kind. Use this with the matching shape fields below instead of `operations`.'),
+  type: z.string().max(64).optional().describe('(flat create) Node type'),
+  name: z.string().max(512).optional().describe('(flat create/update) Node name'),
+  properties: propertiesSchema.describe('(flat create) Properties'),
+  summary: z.string().max(2000).optional().describe('(flat create/update) Summary'),
+  confidence: z.number().min(0).max(1).optional().describe('(flat) Confidence'),
+  node_id: z.string().optional().describe('(flat update/delete) Target node id'),
+  set: propertiesSchema.describe('(flat update) Properties to set'),
+  unset: z.array(z.string().max(128)).max(100).optional().describe('(flat update) Properties to remove'),
+  namespace: z.string().max(64).optional().describe('Optional target scope/namespace'),
+  task_id: z.string().max(128).optional().describe('Optional task ID attribution'),
+  idempotency_key: z.string().max(128).optional().describe('Optional deduplication key for safe retries'),
+};
+
+export function registerMutateStateV2(server: McpServer, ctx: ToolRuntimeContext): void {
+  server.registerTool('mutate_state', {
+    description:
+      'Create, update, or delete nodes in the Cognitive State Tree. ' +
+      'Pass `operations: [{op:"create"|"update"|"delete", ...}]` for one or more atomic mutations. ' +
+      'A single flat operation (no `operations` wrapper) is also accepted and auto-wrapped.',
+    inputSchema: mutateInputSchema,
+  }, async (input) => {
+    try {
+      const ops = normalizeOperations(input);
+      if (ops.length === 0) {
+        return {
+          content: [{ type: 'text' as const, text: 'Error: provide `operations` array, or flat single-op fields with `op`.' }],
+          isError: true,
+        };
+      }
+
+      const { scopedCore, namespace, caller } = resolveWriteCore(ctx, input.namespace);
+      await authorizeCaller(ctx.policy, caller, 'mutate_state', {
+        ...input,
+        namespace,
+        operations: ops,
+      });
+
+      const { value: response, replayed } = await ctx.core.idempotencyStore.run(
+        input.idempotency_key,
+        namespace,
+        'mutate_state',
+        () => {
+          const warnings: string[] = [];
+          for (const op of ops) {
+            if (op.op === 'create') {
+              const dupes = detectDuplicates(scopedCore.stateTree, op.type, op.name);
+              if (dupes.length > 0) {
+                const existing = dupes[0].existing;
+                warnings.push(
+                  `Warning: "${op.name}" (${op.type}) already exists as node ${existing.id}. Consider updating instead.`,
+                );
+              }
+            }
+          }
+
+          const result = scopedCore.stateTree.mutate(
+            ops,
+            extractAttribution(caller, { task_id: input.task_id }),
+          );
+
+          for (const r of result.results) {
+            ctx.core.cache.invalidateNode(r.node_id);
+          }
+          ctx.core.cache.invalidateNamespace(namespace);
+
+          const payload: Record<string, unknown> = { ...result, namespace };
+          if (warnings.length > 0) payload['warnings'] = warnings;
+          return payload;
+        },
+      );
+
+      return {
+        content: [{
+          type: 'text' as const,
+          text: JSON.stringify(replayed ? { ...response, idempotent_replay: true } : response),
+        }],
+      };
+    } catch (err) {
+      return formatToolError(err);
+    }
+  });
+}
+
 export function registerMutateState(server: McpServer, stateTree: StateTree, cache: EngineCache): void {
   server.registerTool('mutate_state', {
     description:
       'Create, update, or delete nodes in the Cognitive State Tree. ' +
       'Pass `operations: [{op:"create"|"update"|"delete", ...}]` for one or more atomic mutations. ' +
       'A single flat operation (no `operations` wrapper) is also accepted and auto-wrapped.',
-    inputSchema: {
-      operations: z.array(opSchema).max(50).optional()
-        .describe('Array of mutation operations (max 50). When omitted, a flat single op may be passed at the top level.'),
-      // Flat single-op fallback fields — recognised when `operations` is absent.
-      op: z.enum(['create', 'update', 'delete']).optional()
-        .describe('(flat single-op) Mutation kind. Use this with the matching shape fields below instead of `operations`.'),
-      type: z.string().max(64).optional().describe('(flat create) Node type'),
-      name: z.string().max(512).optional().describe('(flat create/update) Node name'),
-      properties: propertiesSchema.describe('(flat create) Properties'),
-      summary: z.string().max(2000).optional().describe('(flat create/update) Summary'),
-      confidence: z.number().min(0).max(1).optional().describe('(flat) Confidence'),
-      node_id: z.string().optional().describe('(flat update/delete) Target node id'),
-      set: propertiesSchema.describe('(flat update) Properties to set'),
-      unset: z.array(z.string().max(128)).max(100).optional().describe('(flat update) Properties to remove'),
-    },
+    inputSchema: mutateInputSchema,
   }, async (input) => {
     try {
       const ops = normalizeOperations(input);
@@ -80,11 +157,12 @@ export function registerMutateState(server: McpServer, stateTree: StateTree, cac
         }
       }
 
-      const result = stateTree.mutate(ops);
+      const result = stateTree.mutate(ops, input.task_id ? { task_id: input.task_id } : undefined);
 
       for (const r of result.results) {
         cache.invalidateNode(r.node_id);
       }
+      cache.invalidateNamespace(stateTree.ns);
 
       const response: Record<string, unknown> = { ...result };
       if (warnings.length > 0) response['warnings'] = warnings;
@@ -93,25 +171,12 @@ export function registerMutateState(server: McpServer, stateTree: StateTree, cac
         content: [{ type: 'text' as const, text: JSON.stringify(response) }],
       };
     } catch (err) {
-      return {
-        content: [{
-          type: 'text' as const,
-          text: `Error: ${err instanceof Error ? err.message : String(err)}`,
-        }],
-        isError: true,
-      };
+      return formatToolError(err);
     }
   });
 }
 
-/**
- * Accept either:
- *   { operations: [{ op, ... }, ...] }     — canonical
- *   { op, type, name, ... }                — flat single-op convenience
- * and produce a clean MutationOp[]. Strips fields that aren't part of
- * the destination op shape so passthrough'd extras don't reach the DB.
- */
-function normalizeOperations(input: Record<string, unknown>): MutationOp[] {
+export function normalizeOperations(input: Record<string, unknown>): MutationOp[] {
   const list = Array.isArray(input['operations']) && input['operations'].length > 0
     ? input['operations'] as Record<string, unknown>[]
     : (input['op'] ? [input as Record<string, unknown>] : []);

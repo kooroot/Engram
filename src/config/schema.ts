@@ -5,9 +5,9 @@ export const ConfigSchema = z.object({
   dbFilename: z.string().default('engram.db'),
   vecDbFilename: z.string().default('engram-vec.db'),
 
-  /** Namespace for memory isolation (multi-tenant/multi-project). Default 'default'. */
-  namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_\-.]+$/,
-    'Namespace must be alphanumeric with dashes/dots/underscores').default('default'),
+  /** Namespace for memory isolation (multi-tenant/multi-project, supports scoped forms like `project:foo` or `team:bar`). Default 'default'. */
+  namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_\-.:]+$/,
+    'Namespace must be alphanumeric with dashes/dots/underscores/colons').default('default'),
 
   cache: z.object({
     contextCacheSize: z.number().int().positive().default(100),

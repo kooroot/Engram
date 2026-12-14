@@ -1,0 +1,128 @@
+# Engram v2 — Remote Streamable HTTP MCP & Multi-Agent Setup Guide
+
+Engram v2 exposes a unified **Streamable HTTP MCP** endpoint (`/mcp`) alongside **OAuth 2.1** metadata and per-agent scoped credentials (`~/.engram/tokens.yaml`). Local agents keep using `stdio` (`engram mcp`) or local HTTP, while cloud agents (OpenAI Dots, Claude Duet, Grok Bot, Manus 2.0) connect securely over HTTPS.
+
+---
+
+## 1. Create `~/.engram/tokens.yaml`
+
+Restrict file permissions (`chmod 600 ~/.engram/tokens.yaml`) so tokens are owner-readable only.
+
+```yaml
+tokens:
+  # Lead agent: full read/write on global rules + project:agent-hub
+  - token: "eng_duet_replace_with_random_secret"
+    agent_id: "claude-duet"
+    role: "lead"
+    default_namespace: "project:agent-hub"
+    read_scopes: ["global", "project:agent-hub"]
+    write_scopes: ["global", "project:agent-hub"]
+
+  # Worker agent: read global rules, write only inside project:agent-hub
+  # You can also store a SHA-256 hex hash via `token_sha256` instead of plaintext.
+  - token_sha256: "REPLACE_WITH_64_HEX_CHAR_SHA256_OF_TOKEN"
+    agent_id: "manus-v2"
+    role: "coder"
+    default_namespace: "project:agent-hub"
+    read_scopes: ["global", "project:agent-hub"]
+    write_scopes: ["project:agent-hub"]
+
+oauth_clients:
+  # OAuth 2.1 PKCE (S256) client for cloud MCP connectors (e.g. OpenAI Dots / Claude Duet)
+  - client_id: "openai-dots"
+    redirect_uris:
+      - "https://chatgpt.com/connector_platform_oauth_redirect"
+    agent_id: "openai-dot"
+    role: "researcher"
+    default_namespace: "project:agent-hub"
+    read_scopes: ["global", "project:agent-hub"]
+    write_scopes: ["project:agent-hub"]
+```
+
+Generate a strong token + optional SHA-256 digest:
+
+```bash
+TOKEN="eng_$(openssl rand -hex 24)"
+echo "token:        $TOKEN"
+printf "%s" "$TOKEN" | shasum -a 256
+```
+
+---
+
+## 2. Start the Engram v2 Server
+
+```bash
+export ENGRAM_PUBLIC_URL="https://engram.yourdomain.com"
+export ENGRAM_OAUTH_APPROVAL_SECRET="your-operator-approval-secret"
+engram serve --host 127.0.0.1 --port 3333
+```
+
+Endpoints exposed:
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `POST / GET / DELETE /mcp` | Streamable HTTP MCP (stateful sessions via `Mcp-Session-Id` + stateless fallback) |
+| `GET /.well-known/oauth-protected-resource` | RFC 9728 Protected Resource Metadata |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 Authorization Server Metadata (PKCE `S256`) |
+| `GET / POST /authorize` | OAuth 2.1 authorization endpoint (interactive consent or `ENGRAM_OAUTH_AUTO_APPROVE=1`) |
+| `POST /token` | OAuth 2.1 token exchange (`authorization_code` + PKCE `S256`, `client_credentials`) |
+| `GET /api/health` | Liveness & version check (`auth` exempt) |
+| `GET /api/usage` | Per-tool and per-agent (`by_agent`) usage metrics |
+| `POST /api/mutate`, `/api/link`, `/api/log`, `/api/handoff`, `/api/brief`, `/api/pin-rule` | HTTP write & orchestration endpoints (PolicyHook enforced) |
+
+---
+
+## 3. Expose HTTPS Safely (Never Bind Plain HTTP to `0.0.0.0`)
+
+### Option A: Cloudflare Tunnel (Recommended for Custom Domains)
+
+```bash
+brew install cloudflared
+cloudflared tunnel login
+cloudflared tunnel create engram-hub
+cloudflared tunnel route dns engram-hub engram.yourdomain.com
+cloudflared tunnel run --url http://127.0.0.1:3333 engram-hub
+```
+
+When running behind Cloudflare Tunnel, optionally set `ENGRAM_TRUST_PROXY=1` only if you want per-client IP rate limiting from `X-Forwarded-For` (Bearer tokens already rate-limit per SHA-256 token fingerprint regardless of proxy headers).
+
+### Option B: Tailscale Funnel (Zero-Config HTTPS on `*.ts.net`)
+
+```bash
+tailscale funnel --bg http://127.0.0.1:3333
+# Your public endpoint is https://<machine>.<tailnet>.ts.net/mcp
+```
+
+Set `ENGRAM_PUBLIC_URL=https://<machine>.<tailnet>.ts.net` so OAuth 2.1 discovery metadata advertises the exact public origin.
+
+---
+
+## 4. Connect Agents
+
+### Local Claude Code / Codex CLI (`stdio` — unchanged)
+```bash
+claude mcp add engram -- engram mcp
+```
+
+### Local or Remote HTTP MCP Client (Bearer Token)
+- **URL:** `https://engram.yourdomain.com/mcp` (or `http://127.0.0.1:3333/mcp`)
+- **Transport:** Streamable HTTP
+- **Header:** `Authorization: Bearer eng_duet_...`
+
+### Cloud Custom Connectors (OpenAI Dots / Claude Duet / Manus 2.0)
+- **MCP Server URL:** `https://engram.yourdomain.com/mcp`
+- **Auth:** OAuth 2.1 (auto-discovered via `/.well-known/oauth-protected-resource` → `/.well-known/oauth-authorization-server`) or static Bearer token from `tokens.yaml`.
+
+---
+
+## 5. Verify with `engram doctor --remote`
+
+```bash
+engram doctor --remote --url https://engram.yourdomain.com
+```
+
+Checks performed:
+1. SQLite driver (`bun:sqlite` / `node:sqlite`) + `sqlite-vec` extension status
+2. `~/.engram/tokens.yaml` existence, schema validity, and file permissions (`0600`)
+3. `cloudflared` / `tailscale` tunnel availability
+4. Live `/api/health`, `/.well-known/oauth-authorization-server`, and `/mcp` auth gate (`401 + WWW-Authenticate`)

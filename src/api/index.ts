@@ -2,13 +2,32 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { EngramCore } from '../service.js';
-import { createEngramCore } from '../service.js';
 import * as svc from '../service.js';
 import { metrics, renderMetrics, startTimer } from '../metrics.js';
 import { log, newRequestId } from '../logger.js';
 import { RateLimiter, type RateLimitConfig } from '../rate-limit.js';
+import { ENGRAM_VERSION } from '../version.js';
+import {
+  authorizeCaller,
+  EngramPolicyError,
+  ScopeOnlyPolicyService,
+  type CallerContext,
+  type PolicyHookService,
+} from '../policy/index.js';
+import {
+  CallerResolver,
+  loadTokensFile,
+  resolveTokensFilePath,
+  type TokensFileConfig,
+} from '../auth/tokens.js';
+import { OAuth2Server } from '../auth/oauth.js';
+import { StreamableMcpRouter } from './mcp-transport.js';
+import { normalizeOperations } from '../tools/mutate-state.js';
+import { normalizeLinkOps } from '../tools/link-entities.js';
+import { IdempotencyConflictError } from '../db/idempotency.js';
+import type { ToolModule } from '../tools/index.js';
 
 const VALID_EVENT_TYPES = ['observation', 'action', 'mutation', 'query', 'system'] as const;
 
@@ -17,6 +36,46 @@ const contextBodySchema = z.object({
   entities: z.array(z.string().max(512)).max(20).optional(),
   max_tokens: z.number().min(100).max(8000).optional(),
   strategy: z.enum(['graph', 'semantic', 'hybrid']).optional(),
+  read_scopes: z.array(z.string().max(64)).max(16).optional(),
+});
+
+const briefBodySchema = z.object({
+  project: z.string().max(64).optional(),
+  task_id: z.string().max(128).optional(),
+  max_tokens: z.number().min(100).max(8000).optional(),
+  read_scopes: z.array(z.string().max(64)).max(16).optional(),
+});
+
+const handoffBodySchema = z.object({
+  task_id: z.string().min(1).max(128),
+  namespace: z.string().max(64).optional(),
+  status: z.enum(['in_progress', 'handoff', 'review', 'completed', 'failed']).optional(),
+  summary: z.string().min(1).max(4000),
+  artifacts: z.array(z.unknown()).max(50).optional(),
+  open_issues: z.array(z.unknown()).max(50).optional(),
+  from_role: z.string().max(64).optional(),
+  to_role: z.string().max(64).optional(),
+  idempotency_key: z.string().max(128).optional(),
+});
+
+const pinRuleBodySchema = z.object({
+  name: z.string().min(1).max(512),
+  summary: z.string().min(1).max(2000),
+  scope: z.string().max(64).optional(),
+  properties: z.record(z.unknown()).optional(),
+  task_id: z.string().max(128).optional(),
+  idempotency_key: z.string().max(128).optional(),
+});
+
+const logEventBodySchema = z.object({
+  type: z.enum(VALID_EVENT_TYPES),
+  source: z.enum(['user', 'agent', 'system']).optional(),
+  session_id: z.string().max(128).optional(),
+  content: z.record(z.unknown()),
+  namespace: z.string().max(64).optional(),
+  task_id: z.string().max(128).optional(),
+  role: z.string().max(64).optional(),
+  idempotency_key: z.string().max(128).optional(),
 });
 
 // M1: strict validation for import bundles. Caps array sizes so an
@@ -24,7 +83,7 @@ const contextBodySchema = z.object({
 const MAX_BUNDLE_ARRAY = 100_000;
 const bundleSchema = z.object({
   version: z.number(),
-  namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_\-.]+$/),
+  namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_\-.:]+$/),
   exported_at: z.string(),
   nodes: z.array(z.unknown()).max(MAX_BUNDLE_ARRAY),
   edges: z.array(z.unknown()).max(MAX_BUNDLE_ARRAY),
@@ -44,7 +103,7 @@ function envInt(name: string, fallback: number): number {
 }
 
 function validateNamespace(ns: string): boolean {
-  return /^[a-zA-Z0-9_\-.]+$/.test(ns) && ns.length >= 1 && ns.length <= 64;
+  return /^[a-zA-Z0-9_\-.:]+$/.test(ns) && ns.length >= 1 && ns.length <= 64;
 }
 
 /**
@@ -57,7 +116,7 @@ function validateNamespace(ns: string): boolean {
 async function resolveClientKey(
   c: any,
   trustProxy: boolean,
-  getConnInfo: (c: any) => { remote?: { address?: string; port?: number } },
+  getConnInfo: ((c: any) => { remote?: { address?: string; port?: number } }) | null,
 ): Promise<string> {
   const authHeader = c.req.header('authorization') ?? '';
   if (authHeader.startsWith('Bearer ')) {
@@ -71,11 +130,13 @@ async function resolveClientKey(
     if (fwd) return `ip:${fwd}`;
   }
 
-  try {
-    const info = getConnInfo(c);
-    if (info.remote?.address) return `ip:${info.remote.address}`;
-  } catch {
-    // conninfo not wired — fall through
+  if (getConnInfo) {
+    try {
+      const info = getConnInfo(c);
+      if (info.remote?.address) return `ip:${info.remote.address}`;
+    } catch {
+      // conninfo not wired — fall through
+    }
   }
   return 'anon';
 }
@@ -91,7 +152,8 @@ function normalizePath(path: string): string {
   return path
     .replace(/\/api\/nodes\/[^/]+/, '/api/nodes/:id')
     .replace(/\/api\/edges\/[^/]+/, '/api/edges/:nodeId')
-    .replace(/\/api\/history\/[^/]+/, '/api/history/:nodeId');
+    .replace(/\/api\/history\/[^/]+/, '/api/history/:nodeId')
+    .replace(/\/api\/handoff\/[^/]+/, '/api/handoff/:taskId');
 }
 
 export interface ApiOptions {
@@ -100,21 +162,39 @@ export interface ApiOptions {
   /** Rate limit config (overrides env). Set to `false` to disable. */
   rateLimit?: RateLimitConfig | false;
   /**
-   * Bearer token(s) required for API access.
+   * Legacy Bearer token(s) required for API access.
    * - Single string: that token must match
    * - Array: any matching token is allowed
-   * - undefined: reads ENGRAM_API_TOKEN env (comma-separated); unset → auth disabled
+   * - undefined: reads ENGRAM_API_TOKEN env (comma-separated)
    */
   authTokens?: string | string[];
+  /** Explicit path to `tokens.yaml`. Pass `false` to skip auto-discovering `~/.engram/tokens.yaml`. */
+  tokensFile?: string | false;
+  /** In-memory `tokens.yaml` config (overrides disk loading; ideal for tests and embedding). */
+  tokensConfig?: TokensFileConfig;
+  /** PolicyHook implementation (defaults to `ScopeOnlyPolicyService`). */
+  policy?: PolicyHookService;
+  /** Extra pluggable MCP tool modules (e.g. `hub_*` orchestrator tools) mounted on `/mcp`. */
+  extraToolModules?: ReadonlyArray<ToolModule>;
+  /** Public base URL advertised in OAuth 2.1 metadata (defaults to ENGRAM_PUBLIC_URL or request origin). */
+  publicUrl?: string;
+  /** Auto-approve pre-registered OAuth 2.1 clients on GET /authorize. */
+  oauthAutoApprove?: boolean;
+  /** Enable RFC 7591 dynamic client registration (`POST /register`). */
+  oauthDynamicRegistration?: boolean;
+  /** Force stateless MCP mode on `/mcp`. Default false (supports both stateful sessions and stateless calls). */
+  mcpStateless?: boolean;
+  /** Force JSON responses for Streamable HTTP MCP instead of SSE. Default true. */
+  mcpEnableJsonResponse?: boolean;
 }
 
-/** Build token set from option or env var */
-function resolveAuthTokens(opt?: string | string[]): Set<string> {
-  if (Array.isArray(opt)) return new Set(opt.filter(Boolean));
-  if (typeof opt === 'string') return new Set([opt].filter(Boolean));
+/** Build token list from option or env var */
+function resolveLegacyTokens(opt?: string | string[]): string[] {
+  if (Array.isArray(opt)) return opt.filter(Boolean);
+  if (typeof opt === 'string') return opt ? [opt] : [];
   const env = process.env['ENGRAM_API_TOKEN'];
-  if (!env) return new Set();
-  return new Set(env.split(',').map(t => t.trim()).filter(Boolean));
+  if (!env) return [];
+  return env.split(',').map(t => t.trim()).filter(Boolean);
 }
 
 /** Extract rate limit config from env vars (M3: NaN-safe) */
@@ -127,110 +207,159 @@ function envRateLimit(): RateLimitConfig | false {
   };
 }
 
-export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono {
-  const app = new Hono();
+const PUBLIC_PATHS = new Set([
+  '/api/health',
+  '/.well-known/oauth-protected-resource',
+  '/.well-known/oauth-authorization-server',
+  '/authorize',
+  '/token',
+  '/register',
+]);
+
+type AppEnv = {
+  Variables: {
+    caller: CallerContext;
+  };
+};
+
+export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<AppEnv> {
+  const app = new Hono<AppEnv>();
   const allowPerRequest = opts.allowPerRequestNamespace ?? true;
-
-  // H-B3: Bounded LRU cache for per-request namespace cores.
-  // Eviction closes the DB connection so descriptors/memory stay capped.
-  const CORE_CACHE_MAX = envInt('ENGRAM_CORE_CACHE_SIZE', 32);
+  const policy: PolicyHookService = opts.policy ?? ScopeOnlyPolicyService;
   const namespaceAllowlist = parseAllowlist(process.env['ENGRAM_NAMESPACE_ALLOWLIST']);
-  const coreCache = new Map<string, EngramCore>();
-  coreCache.set(defaultCore.config.namespace, defaultCore);
 
-  function touchLru(ns: string, core: EngramCore): void {
-    // Map iteration order is insertion order; delete+set moves to end
-    coreCache.delete(ns);
-    coreCache.set(ns, core);
-  }
-
-  function getOrCreateCore(ns: string): EngramCore {
-    const existing = coreCache.get(ns);
-    if (existing) {
-      touchLru(ns, existing);
-      return existing;
-    }
-
-    // Namespace allowlist enforcement
-    if (namespaceAllowlist && !namespaceAllowlist.has(ns)) {
-      throw new Error(`Namespace '${ns}' is not in the allowlist`);
-    }
-
-    // Evict oldest non-default entry when at capacity
-    if (coreCache.size >= CORE_CACHE_MAX) {
-      for (const [key, core] of coreCache) {
-        if (key === defaultCore.config.namespace) continue;
-        coreCache.delete(key);
-        try { core.close(); } catch { /* ignore */ }
-        break;
+  // Load `tokens.yaml` (if provided or discovered on disk)
+  let tokensConfig: TokensFileConfig | undefined = opts.tokensConfig;
+  if (!tokensConfig && opts.tokensFile !== false) {
+    const filePath = resolveTokensFilePath(defaultCore.config.dataDir, opts.tokensFile);
+    if (filePath) {
+      try {
+        tokensConfig = loadTokensFile(filePath);
+        log.info('tokens_loaded', {
+          path: filePath,
+          tokens: tokensConfig.tokens.length,
+          oauth_clients: tokensConfig.oauth_clients.length,
+        });
+      } catch (err) {
+        log.warn('tokens_load_failed', { path: filePath, error: String(err) });
       }
     }
-
-    const core = createEngramCore({ namespace: ns });
-    coreCache.set(ns, core);
-    return core;
   }
 
-  /** Resolve which EngramCore to use for this request */
-  function resolveCore(c: any): EngramCore {
-    if (!allowPerRequest) return defaultCore;
-
-    const nsFromQuery = c.req.query('namespace');
-    const nsFromHeader = c.req.header('x-engram-namespace');
-    const requested = nsFromQuery ?? nsFromHeader;
-
-    if (!requested || requested === defaultCore.config.namespace) {
-      return defaultCore;
-    }
-
-    if (!validateNamespace(requested)) {
-      throw new Error('Invalid namespace format');
-    }
-
-    return getOrCreateCore(requested);
-  }
-
-  const corsOrigin = process.env['ENGRAM_CORS_ORIGIN'] ?? '*';
-  app.use('*', cors({ origin: corsOrigin }));
-
-  // Auth: Bearer token. Runs BEFORE rate limit so unauthenticated requests
-  // don't consume legit user rate budget. Failures are metered/logged so
-  // brute-force attempts are visible.
-  const tokens = resolveAuthTokens(opts.authTokens);
-  // M4: warn if ENGRAM_API_TOKEN is set but produced no valid tokens
-  if (process.env['ENGRAM_API_TOKEN'] !== undefined && tokens.size === 0) {
+  const legacyTokens = resolveLegacyTokens(opts.authTokens);
+  if (process.env['ENGRAM_API_TOKEN'] !== undefined && legacyTokens.length === 0 && !tokensConfig) {
     log.warn('auth_misconfigured', {
       hint: 'ENGRAM_API_TOKEN is set but no valid token parsed — auth is DISABLED',
     });
   }
 
-  if (tokens.size > 0) {
-    // Pre-compute token buffers for timing-safe compare (M5)
-    const tokenBuffers = [...tokens].map(t => Buffer.from(t));
+  const oauthServer = new OAuth2Server({
+    defaultNamespace: defaultCore.config.namespace,
+    clients: tokensConfig?.oauth_clients ?? [],
+    publicUrl: opts.publicUrl ?? process.env['ENGRAM_PUBLIC_URL'],
+    autoApprove: opts.oauthAutoApprove,
+    dynamicRegistration: opts.oauthDynamicRegistration,
+  });
 
-    app.use('*', async (c, next) => {
-      if (c.req.path === '/api/health') return next();
+  const resolver = new CallerResolver({
+    defaultNamespace: defaultCore.config.namespace,
+    legacyTokens,
+    tokensConfig,
+    resolveDynamicToken: (tok) => oauthServer.resolveAccessToken(tok),
+  });
 
-      const header = c.req.header('authorization') ?? '';
-      if (!header.startsWith('Bearer ')) {
-        metrics.authFailures.inc({ reason: 'missing' });
-        log.warn('auth_missing', { path: c.req.path });
-        return c.json({ error: 'Missing Authorization header' }, 401);
-      }
-      const provided = Buffer.from(header.slice(7).trim());
-      const ok = tokenBuffers.some(buf =>
-        buf.length === provided.length && timingSafeEqual(buf, provided)
-      );
-      if (!ok) {
-        metrics.authFailures.inc({ reason: 'invalid' });
-        log.warn('auth_invalid', { path: c.req.path });
-        return c.json({ error: 'Invalid token' }, 403);
-      }
-      return next();
-    });
+  const mcpRouter = new StreamableMcpRouter({
+    core: defaultCore,
+    policy,
+    extraModules: opts.extraToolModules,
+    stateless: opts.mcpStateless,
+    enableJsonResponse: opts.mcpEnableJsonResponse ?? true,
+  });
+
+  function getScopedCore(ns: string): EngramCore {
+    if (!ns || ns === defaultCore.config.namespace) return defaultCore;
+    if (!validateNamespace(ns)) {
+      throw new Error('Invalid namespace format');
+    }
+    if (namespaceAllowlist && !namespaceAllowlist.has(ns)) {
+      throw new Error(`Namespace '${ns}' is not in the allowlist`);
+    }
+    return defaultCore.forNamespace(ns);
   }
 
-  // Rate limiting (per remote address)
+  /** Resolve which EngramCore to use for a REST request */
+  function resolveCore(c: any, bodyNamespace?: string): EngramCore {
+    if (!allowPerRequest) return defaultCore;
+    const caller = c.get('caller') as CallerContext | undefined;
+    const requested = bodyNamespace
+      ?? c.req.query('namespace')
+      ?? c.req.header('x-engram-namespace')
+      ?? caller?.defaultNamespace;
+    if (!requested || requested === defaultCore.config.namespace) {
+      return defaultCore;
+    }
+    return getScopedCore(requested);
+  }
+
+  const corsOrigin = process.env['ENGRAM_CORS_ORIGIN'] ?? '*';
+  app.use('*', cors({
+    origin: corsOrigin,
+    allowHeaders: [
+      'Content-Type',
+      'Authorization',
+      'Mcp-Session-Id',
+      'MCP-Protocol-Version',
+      'Last-Event-ID',
+      'X-Engram-Namespace',
+      'X-Engram-Agent-Id',
+      'X-Engram-Role',
+      'X-Engram-Task-Id',
+    ],
+    exposeHeaders: ['Mcp-Session-Id', 'X-Request-ID'],
+  }));
+
+  // Auth & Caller resolution: runs BEFORE rate limit so unauthenticated
+  // requests don't consume legit agent rate budget.
+  app.use('*', async (c, next) => {
+    const headerHints = {
+      agentId: c.req.header('x-engram-agent-id')?.trim() || undefined,
+      role: c.req.header('x-engram-role')?.trim() || undefined,
+      taskId: c.req.header('x-engram-task-id')?.trim() || undefined,
+      namespace: c.req.header('x-engram-namespace')?.trim() || undefined,
+    };
+
+    if (PUBLIC_PATHS.has(c.req.path)) {
+      c.set('caller', resolver.anonymousCaller(headerHints));
+      return next();
+    }
+
+    if (!resolver.isAuthRequired) {
+      c.set('caller', resolver.anonymousCaller(headerHints));
+      return next();
+    }
+
+    const header = c.req.header('authorization') ?? '';
+    if (!header.startsWith('Bearer ')) {
+      metrics.authFailures.inc({ reason: 'missing' });
+      log.warn('auth_missing', { path: c.req.path });
+      const origin = (opts.publicUrl ?? process.env['ENGRAM_PUBLIC_URL'] ?? new URL(c.req.url).origin).replace(/\/+$/, '');
+      c.header('WWW-Authenticate', `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`);
+      return c.json({ error: 'Missing Authorization header' }, 401);
+    }
+
+    const token = header.slice(7).trim();
+    const caller = resolver.resolveBearer(token, headerHints);
+    if (!caller) {
+      metrics.authFailures.inc({ reason: 'invalid' });
+      log.warn('auth_invalid', { path: c.req.path });
+      return c.json({ error: 'Invalid token' }, 403);
+    }
+
+    c.set('caller', caller);
+    return next();
+  });
+
+  // Rate limiting (per token fingerprint or remote address)
   const rlConfig = opts.rateLimit ?? envRateLimit();
   const limiter = rlConfig === false ? null : new RateLimiter(rlConfig);
 
@@ -239,12 +368,12 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono 
     || process.env['ENGRAM_TRUST_PROXY'] === 'true';
 
   if (limiter) {
-    // Lazy import so tests without @hono/node-server still run
-    const conninfoPromise = import('@hono/node-server/conninfo').then(m => m.getConnInfo);
+    const conninfoPromise = import('@hono/node-server/conninfo')
+      .then(m => m.getConnInfo)
+      .catch(() => null);
 
     app.use('*', async (c, next) => {
-      // Monitoring endpoints exempt
-      if (c.req.path === '/api/health' || c.req.path === '/api/metrics') {
+      if (c.req.path === '/api/health' || c.req.path === '/api/metrics' || c.req.path.startsWith('/.well-known/')) {
         return next();
       }
 
@@ -265,30 +394,51 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono 
     const requestId = newRequestId();
     const stop = startTimer();
     const method = c.req.method;
-    const path = c.req.path;
+    const reqPath = c.req.path;
 
     c.header('X-Request-ID', requestId);
     await next();
 
     const duration = stop();
     const status = c.res.status;
-    const labels = { method, path: normalizePath(path), status: String(status) };
+    const labels = { method, path: normalizePath(reqPath), status: String(status) };
 
     metrics.apiRequests.inc(labels);
     metrics.apiDuration.observe(labels, duration);
     if (status >= 400) metrics.apiErrors.inc(labels);
 
-    log.info('http', { requestId, method, path, status, duration_ms: Math.round(duration * 1000) });
+    log.info('http', {
+      requestId,
+      method,
+      path: reqPath,
+      status,
+      agent_id: c.get('caller')?.agentId,
+      duration_ms: Math.round(duration * 1000),
+    });
   });
 
-  // ─── Metrics ───────────────────────────────────
+  // ─── OAuth 2.1 Discovery & Token Endpoints ─────
+  oauthServer.mount(app as unknown as Hono);
+
+  // ─── Remote Streamable HTTP MCP (/mcp) ─────────
+  app.all('/mcp', async (c) => {
+    const caller = c.get('caller');
+    return mcpRouter.handle(c, caller);
+  });
+
+  // ─── Metrics & Health ──────────────────────────
 
   app.get('/api/metrics', (c) => {
     return c.text(renderMetrics(), 200, { 'Content-Type': 'text/plain; version=0.0.4' });
   });
 
   app.get('/api/health', (c) => {
-    return c.json({ status: 'ok', version: '0.1.0' });
+    return c.json({
+      status: 'ok',
+      version: ENGRAM_VERSION,
+      mcp: true,
+      auth: resolver.isAuthRequired,
+    });
   });
 
   // ─── Status ────────────────────────────────────
@@ -303,6 +453,21 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono 
   app.get('/api/namespaces', (c) => {
     const list = svc.listNamespaces(defaultCore);
     return c.json({ namespaces: list, current: defaultCore.config.namespace });
+  });
+
+  // ─── Usage (with per-agent breakdown) ──────────
+
+  app.get('/api/usage', (c) => {
+    const days = safeInt(c.req.query('days'), 7);
+    const sinceMs = Date.now() - days * 86_400_000;
+    const nsFilter = c.req.query('namespace') || undefined;
+    return c.json({
+      days,
+      totals: defaultCore.usageLog.totals(sinceMs, nsFilter),
+      by_tool: defaultCore.usageLog.byTool(sinceMs, nsFilter),
+      by_agent: defaultCore.usageLog.byAgent(sinceMs, nsFilter),
+      by_namespace: defaultCore.usageLog.byNamespace(sinceMs),
+    });
   });
 
   // ─── Nodes ─────────────────────────────────────
@@ -358,34 +523,298 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono 
     return c.json({ events, count: events.length, namespace: core.config.namespace });
   });
 
-  // ─── Context ───────────────────────────────────
+  // ─── Context & Brief ───────────────────────────
 
-  // M11: body size limits (smaller for context, larger for import)
   const MAX_CONTEXT_BYTES = envInt('ENGRAM_CONTEXT_MAX_BYTES', 64_000);
+  const MAX_MUTATE_BYTES = envInt('ENGRAM_MUTATE_MAX_BYTES', 512_000);
   const MAX_IMPORT_BYTES = envInt('ENGRAM_IMPORT_MAX_BYTES', 16 * 1024 * 1024);
 
   app.post('/api/context',
     bodyLimit({ maxSize: MAX_CONTEXT_BYTES, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
     async (c) => {
-    const core = resolveCore(c);
-    let body: z.infer<typeof contextBodySchema>;
-    try {
-      const raw = await c.req.json();
-      body = contextBodySchema.parse(raw);
-    } catch (err) {
-      const message = err instanceof z.ZodError
-        ? err.errors.map(e => e.message).join(', ')
-        : 'Invalid JSON body';
-      return c.json({ error: message }, 400);
-    }
+      const caller = c.get('caller');
+      const core = resolveCore(c);
+      let body: z.infer<typeof contextBodySchema>;
+      try {
+        const raw = await c.req.json();
+        body = contextBodySchema.parse(raw);
+      } catch (err) {
+        const message = err instanceof z.ZodError
+          ? err.errors.map(e => e.message).join(', ')
+          : 'Invalid JSON body';
+        return c.json({ error: message }, 400);
+      }
 
-    const context = await svc.getContext(core, {
-      topic: body.topic,
-      entities: body.entities,
-      maxTokens: body.max_tokens,
-      strategy: body.strategy,
+      const readScopes = body.read_scopes && body.read_scopes.length > 0
+        ? body.read_scopes
+        : [core.config.namespace];
+      await authorizeCaller(policy, caller, 'get_context', { ...body, read_scopes: readScopes });
+
+      const context = await svc.getContext(core, {
+        topic: body.topic,
+        entities: body.entities,
+        maxTokens: body.max_tokens,
+        strategy: body.strategy,
+        readScopes,
+      });
+      return c.json({ context, namespace: core.config.namespace, read_scopes: readScopes });
     });
-    return c.json({ context, namespace: core.config.namespace });
+
+  app.post('/api/brief',
+    bodyLimit({ maxSize: MAX_CONTEXT_BYTES, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+    async (c) => {
+      const caller = c.get('caller');
+      const core = resolveCore(c);
+      let body: z.infer<typeof briefBodySchema>;
+      try {
+        body = briefBodySchema.parse(await c.req.json());
+      } catch (err) {
+        const message = err instanceof z.ZodError
+          ? err.errors.map(e => e.message).join(', ')
+          : 'Invalid JSON body';
+        return c.json({ error: message }, 400);
+      }
+
+      if (body.read_scopes) {
+        await authorizeCaller(policy, caller, 'engram_context_brief', body);
+      }
+      const brief = svc.getContextBrief(core, {
+        project: body.project,
+        taskId: body.task_id ?? caller.taskId,
+        maxTokens: body.max_tokens,
+        readScopes: body.read_scopes,
+      });
+      return c.json({ brief });
+    });
+
+  // ─── Write API: Mutate / Link / Log / Pin Rule (Phase 4) ───
+
+  app.post('/api/mutate',
+    bodyLimit({ maxSize: MAX_MUTATE_BYTES, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+    async (c) => {
+      const caller = c.get('caller');
+      let raw: Record<string, unknown>;
+      try {
+        raw = await c.req.json() as Record<string, unknown>;
+      } catch {
+        return c.json({ error: 'Invalid JSON body' }, 400);
+      }
+
+      const ops = normalizeOperations(raw);
+      if (ops.length === 0) {
+        return c.json({ error: 'Provide `operations` array or flat single-op fields with `op`' }, 400);
+      }
+      const bodyNs = typeof raw['namespace'] === 'string' ? raw['namespace'] : undefined;
+      const core = resolveCore(c, bodyNs);
+      const taskId = typeof raw['task_id'] === 'string' ? raw['task_id'] : caller.taskId;
+      const idemKey = typeof raw['idempotency_key'] === 'string' ? raw['idempotency_key'] : undefined;
+
+      await authorizeCaller(policy, caller, 'mutate_state', {
+        ...raw,
+        namespace: core.config.namespace,
+        operations: ops,
+      });
+
+      const { value: result, replayed } = await defaultCore.idempotencyStore.run(
+        idemKey,
+        core.config.namespace,
+        'mutate_state',
+        () => {
+          const res = core.stateTree.mutate(ops, {
+            source_agent: caller.agentId,
+            role: caller.role ?? null,
+            task_id: taskId ?? null,
+          });
+          for (const r of res.results) defaultCore.cache.invalidateNode(r.node_id);
+          defaultCore.cache.invalidateNamespace(core.config.namespace);
+          return { ...res, namespace: core.config.namespace };
+        },
+      );
+      return c.json(replayed ? { ...result, idempotent_replay: true } : result);
+    });
+
+  app.post('/api/link',
+    bodyLimit({ maxSize: MAX_MUTATE_BYTES, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+    async (c) => {
+      const caller = c.get('caller');
+      let raw: Record<string, unknown>;
+      try {
+        raw = await c.req.json() as Record<string, unknown>;
+      } catch {
+        return c.json({ error: 'Invalid JSON body' }, 400);
+      }
+
+      const ops = normalizeLinkOps(raw);
+      if (ops.length === 0) {
+        return c.json({ error: 'Provide `operations` array or flat single-op fields with `op`' }, 400);
+      }
+      const bodyNs = typeof raw['namespace'] === 'string' ? raw['namespace'] : undefined;
+      const core = resolveCore(c, bodyNs);
+      const taskId = typeof raw['task_id'] === 'string' ? raw['task_id'] : caller.taskId;
+      const idemKey = typeof raw['idempotency_key'] === 'string' ? raw['idempotency_key'] : undefined;
+
+      await authorizeCaller(policy, caller, 'link_entities', {
+        ...raw,
+        namespace: core.config.namespace,
+        operations: ops,
+      });
+
+      const { value: result, replayed } = await defaultCore.idempotencyStore.run(
+        idemKey,
+        core.config.namespace,
+        'link_entities',
+        () => {
+          const res = core.stateTree.link(ops, {
+            source_agent: caller.agentId,
+            role: caller.role ?? null,
+            task_id: taskId ?? null,
+          });
+          for (const op of ops) {
+            if ('source_id' in op && op.source_id) defaultCore.cache.invalidateNode(op.source_id);
+            if ('target_id' in op && op.target_id) defaultCore.cache.invalidateNode(op.target_id);
+          }
+          defaultCore.cache.invalidateNamespace(core.config.namespace);
+          return { ...res, namespace: core.config.namespace };
+        },
+      );
+      return c.json(replayed ? { ...result, idempotent_replay: true } : result);
+    });
+
+  app.post('/api/log',
+    bodyLimit({ maxSize: MAX_MUTATE_BYTES, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+    async (c) => {
+      const caller = c.get('caller');
+      let body: z.infer<typeof logEventBodySchema>;
+      try {
+        body = logEventBodySchema.parse(await c.req.json());
+      } catch (err) {
+        const message = err instanceof z.ZodError
+          ? err.errors.map(e => e.message).join(', ')
+          : 'Invalid JSON body';
+        return c.json({ error: message }, 400);
+      }
+
+      const core = resolveCore(c, body.namespace);
+      await authorizeCaller(policy, caller, 'log_event', { ...body, namespace: core.config.namespace });
+
+      const { value: result, replayed } = await defaultCore.idempotencyStore.run(
+        body.idempotency_key,
+        core.config.namespace,
+        'log_event',
+        () => {
+          const ev = core.eventLog.append({
+            type: body.type,
+            source: body.source ?? 'agent',
+            session_id: body.session_id,
+            content: body.content,
+            agent_id: caller.agentId,
+            role: body.role ?? caller.role ?? null,
+            task_id: body.task_id ?? caller.taskId ?? null,
+          });
+          return { event_id: ev.id, timestamp: ev.timestamp, namespace: core.config.namespace };
+        },
+      );
+      return c.json(replayed ? { ...result, idempotent_replay: true } : result);
+    });
+
+  app.post('/api/pin-rule',
+    bodyLimit({ maxSize: MAX_CONTEXT_BYTES, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+    async (c) => {
+      const caller = c.get('caller');
+      let body: z.infer<typeof pinRuleBodySchema>;
+      try {
+        body = pinRuleBodySchema.parse(await c.req.json());
+      } catch (err) {
+        const message = err instanceof z.ZodError
+          ? err.errors.map(e => e.message).join(', ')
+          : 'Invalid JSON body';
+        return c.json({ error: message }, 400);
+      }
+
+      const scope = body.scope ?? 'global';
+      if (!validateNamespace(scope)) {
+        return c.json({ error: 'Invalid scope format' }, 400);
+      }
+      await authorizeCaller(policy, caller, 'engram_pin_rule', { ...body, namespace: scope, scope });
+
+      const { value: result, replayed } = await defaultCore.idempotencyStore.run(
+        body.idempotency_key,
+        scope,
+        'engram_pin_rule',
+        () => svc.pinRule(defaultCore, {
+          name: body.name,
+          summary: body.summary,
+          scope,
+          properties: body.properties,
+          attribution: {
+            source_agent: caller.agentId,
+            role: caller.role ?? null,
+            task_id: body.task_id ?? caller.taskId ?? null,
+          },
+        }),
+      );
+      return c.json(replayed ? { ...result, idempotent_replay: true } : result);
+    });
+
+  // ─── Handoff Endpoints (Phase 4) ───────────────
+
+  app.post('/api/handoff',
+    bodyLimit({ maxSize: MAX_MUTATE_BYTES, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+    async (c) => {
+      const caller = c.get('caller');
+      let body: z.infer<typeof handoffBodySchema>;
+      try {
+        body = handoffBodySchema.parse(await c.req.json());
+      } catch (err) {
+        const message = err instanceof z.ZodError
+          ? err.errors.map(e => e.message).join(', ')
+          : 'Invalid JSON body';
+        return c.json({ error: message }, 400);
+      }
+
+      const core = resolveCore(c, body.namespace);
+      await authorizeCaller(policy, caller, 'engram_handoff_pack', {
+        ...body,
+        mode: 'write',
+        namespace: core.config.namespace,
+      });
+
+      const { value: handoff, replayed } = await defaultCore.idempotencyStore.run(
+        body.idempotency_key,
+        core.config.namespace,
+        'engram_handoff_pack',
+        () => svc.writeHandoff(defaultCore, {
+          task_id: body.task_id,
+          namespace: core.config.namespace,
+          from_agent: caller.agentId,
+          from_role: body.from_role ?? caller.role ?? null,
+          to_role: body.to_role ?? null,
+          status: body.status ?? 'handoff',
+          summary: body.summary,
+          artifacts: body.artifacts ?? [],
+          open_issues: body.open_issues ?? [],
+        }),
+      );
+      return c.json(replayed ? { handoff, idempotent_replay: true } : { handoff }, 201);
+    });
+
+  app.get('/api/handoff/:taskId', async (c) => {
+    const caller = c.get('caller');
+    const taskId = c.req.param('taskId');
+    const limit = safeInt(c.req.query('limit'), 10);
+    const nsQuery = c.req.query('namespace');
+    const scopes = nsQuery
+      ? [nsQuery]
+      : (caller.readScopes.length > 0 ? [...caller.readScopes] : [defaultCore.config.namespace]);
+
+    await authorizeCaller(policy, caller, 'engram_handoff_pack', {
+      mode: 'read',
+      task_id: taskId,
+      read_scopes: scopes,
+    });
+
+    const handoffs = defaultCore.handoffStore.listByTask(taskId, scopes, limit);
+    return c.json({ task_id: taskId, latest: handoffs[0] ?? null, handoffs, count: handoffs.length });
   });
 
   // ─── Merge ─────────────────────────────────────
@@ -393,9 +822,11 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono 
   const mergeBodySchema = z.object({
     source: z.string().min(1).max(512),
     target: z.string().min(1).max(512),
+    task_id: z.string().max(128).optional(),
   });
 
   app.post('/api/merge', async (c) => {
+    const caller = c.get('caller');
     const core = resolveCore(c);
     let body: z.infer<typeof mergeBodySchema>;
     try {
@@ -406,8 +837,14 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono 
         : 'Invalid JSON body';
       return c.json({ error: message }, 400);
     }
+    await authorizeCaller(policy, caller, 'merge_nodes', { ...body, namespace: core.config.namespace });
     try {
-      const result = svc.mergeNodes(core, body.source, body.target);
+      const result = svc.mergeNodes(core, body.source, body.target, {
+        source_agent: caller.agentId,
+        role: caller.role ?? null,
+        task_id: body.task_id ?? caller.taskId ?? null,
+      });
+      defaultCore.cache.invalidateNamespace(core.config.namespace);
       return c.json(result);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -434,40 +871,35 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono 
   app.post('/api/import',
     bodyLimit({ maxSize: MAX_IMPORT_BYTES, onError: (c) => c.json({ error: 'Bundle too large' }, 413) }),
     async (c) => {
-    let body: z.infer<typeof importBodySchema>;
-    try {
-      body = importBodySchema.parse(await c.req.json());
-    } catch (err) {
-      const message = err instanceof z.ZodError
-        ? err.errors.map(e => e.message).join(', ')
-        : 'Invalid JSON body';
-      return c.json({ error: message }, 400);
-    }
-
-    const targetNs = body.targetNamespace ?? (body.bundle as any).namespace;
-    let targetCore: EngramCore;
-    try {
-      if (!targetNs || targetNs === defaultCore.config.namespace) {
-        targetCore = defaultCore;
-      } else if (!validateNamespace(targetNs)) {
-        return c.json({ error: 'Invalid target namespace format' }, 400);
-      } else {
-        targetCore = getOrCreateCore(targetNs);
+      let body: z.infer<typeof importBodySchema>;
+      try {
+        body = importBodySchema.parse(await c.req.json());
+      } catch (err) {
+        const message = err instanceof z.ZodError
+          ? err.errors.map(e => e.message).join(', ')
+          : 'Invalid JSON body';
+        return c.json({ error: message }, 400);
       }
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
-    }
 
-    try {
-      const result = svc.importBundle(targetCore, body.bundle as unknown as svc.ExportBundle, {
-        targetNamespace: body.targetNamespace,
-        conflictStrategy: body.strategy,
-      });
-      return c.json(result);
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
-    }
-  });
+      const targetNs = body.targetNamespace ?? (body.bundle as any).namespace;
+      let targetCore: EngramCore;
+      try {
+        targetCore = getScopedCore(targetNs);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+
+      try {
+        const result = svc.importBundle(targetCore, body.bundle as unknown as svc.ExportBundle, {
+          targetNamespace: body.targetNamespace,
+          conflictStrategy: body.strategy,
+        });
+        defaultCore.cache.invalidateNamespace(targetCore.config.namespace);
+        return c.json(result);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    });
 
   // ─── History ───────────────────────────────────
 
@@ -481,7 +913,16 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono 
   // ─── Error handler ─────────────────────────────
 
   app.onError((err, c) => {
-    // Namespace validation errors are client errors (400); others are 500
+    if (
+      err instanceof EngramPolicyError
+      || (err && typeof err === 'object' && (err as { _tag?: unknown })._tag === 'EngramPolicyError')
+    ) {
+      const pe = err as unknown as { code: string; message: string };
+      return c.json({ error: pe.code, message: pe.message }, 403);
+    }
+    if (err instanceof IdempotencyConflictError) {
+      return c.json({ error: err.code, message: err.message }, 409);
+    }
     if (err.message.includes('namespace') || err.message.includes('Invalid')) {
       return c.json({ error: err.message }, 400);
     }

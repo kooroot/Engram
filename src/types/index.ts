@@ -27,4 +27,7 @@ export type {
   QueryParams,
   MutationResult,
   LinkResult,
+  MutationAttribution,
+  HandoffStatus,
+  TaskHandoff,
 } from './operations.js';

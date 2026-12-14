@@ -1,19 +1,42 @@
-import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from '../config/index.js';
+import { openDatabase, type DbAdapter } from './driver.js';
+
+export type { DbAdapter, DbStatement, DbTransaction, RunResult } from './driver.js';
+export { openDatabase, getSqliteDriverInfo } from './driver.js';
+
+export const MAIN_MIGRATIONS = [
+  '001_init_events.sql',
+  '002_init_state_tree.sql',
+  '003_init_node_history.sql',
+  '005_add_namespaces.sql',
+  '007_add_fts5.sql',
+  '008_namespace_scope_fixes.sql',
+  '009_add_usage_log.sql',
+  '010_drop_redundant_indexes.sql',
+  '011_add_last_decayed_at.sql',
+  '012_conditional_fts_triggers.sql',
+  '013_agent_attribution.sql',
+  '014_task_handoffs.sql',
+] as const;
+
+export const VEC_MIGRATIONS = [
+  '004_init_vectors.sql',
+  '006_add_vector_namespaces.sql',
+] as const;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
 
 export interface DatabaseConnection {
-  db: Database.Database;
+  db: DbAdapter;
   close(): void;
 }
 
 // M3: Migration tracking table
-function ensureMigrationTable(db: Database.Database): void {
+function ensureMigrationTable(db: DbAdapter): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS _migrations (
       id    INTEGER PRIMARY KEY,
@@ -23,7 +46,7 @@ function ensureMigrationTable(db: Database.Database): void {
   `);
 }
 
-function runMigrations(db: Database.Database, migrationFiles: string[]): void {
+function runMigrations(db: DbAdapter, migrationFiles: readonly string[]): void {
   const dir = fs.existsSync(MIGRATIONS_DIR)
     ? MIGRATIONS_DIR
     : path.join(__dirname, '..', '..', 'src', 'db', 'migrations');
@@ -59,7 +82,7 @@ function runMigrations(db: Database.Database, migrationFiles: string[]): void {
  * stats that would then go stale as it grows; PRAGMA optimize on close keeps
  * them fresh thereafter.
  */
-function ensurePlannerStats(db: Database.Database): void {
+function ensurePlannerStats(db: DbAdapter): void {
   const stat1Exists = db
     .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'")
     .get();
@@ -76,7 +99,7 @@ export function initMainDb(config: Config): DatabaseConnection {
 
   fs.mkdirSync(config.dataDir, { recursive: true });
 
-  const db = new Database(dbPath);
+  const db = openDatabase(dbPath);
 
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
@@ -94,18 +117,7 @@ export function initMainDb(config: Config): DatabaseConnection {
   db.pragma('mmap_size = 268435456');
   db.pragma('temp_store = MEMORY');
 
-  runMigrations(db, [
-    '001_init_events.sql',
-    '002_init_state_tree.sql',
-    '003_init_node_history.sql',
-    '005_add_namespaces.sql',
-    '007_add_fts5.sql',
-    '008_namespace_scope_fixes.sql',
-    '009_add_usage_log.sql',
-    '010_drop_redundant_indexes.sql',
-    '011_add_last_decayed_at.sql',
-    '012_conditional_fts_triggers.sql',
-  ]);
+  runMigrations(db, MAIN_MIGRATIONS);
 
   ensurePlannerStats(db);
 
@@ -125,7 +137,7 @@ export function initVecDb(config: Config): DatabaseConnection {
 
   fs.mkdirSync(config.dataDir, { recursive: true });
 
-  const db = new Database(dbPath);
+  const db = openDatabase(dbPath);
 
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
@@ -137,10 +149,7 @@ export function initVecDb(config: Config): DatabaseConnection {
   db.pragma('mmap_size = 268435456');
   db.pragma('temp_store = MEMORY');
 
-  runMigrations(db, [
-    '004_init_vectors.sql',
-    '006_add_vector_namespaces.sql',
-  ]);
+  runMigrations(db, VEC_MIGRATIONS);
 
   return {
     db,

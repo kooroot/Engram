@@ -1,45 +1,46 @@
-# [System Architecture Document] AI-Native Persistent Memory Space: "Project Engram"
+# CLAUDE.md — Project Engram v2 Architecture & Engineering Guide
 
-## 1. Context & Role
-You are an Expert AI Architect specializing in high-performance Agentic Systems and Database Engineering. 
-Your objective is to design the core architecture for a next-generation, AI-native persistent memory space named "Project Engram". This system must solve the "Context Bloat" and "High I/O Token Cost" problems inherent in traditional RAG or file-based memory frameworks by transitioning from document-centric to state-centric memory.
+## Overview
 
-## 2. Core Philosophy: The State-Transition Paradigm
-"Project Engram" adopts the architectural philosophy of high-performance deterministic nodes (e.g., modern blockchain clients). We strictly separate **History (Event Log)** from the **Cognitive State (World State)**.
+**Engram (`@kooroot/engram` v2)** is an AI-native persistent multi-agent memory hub built on a **State-Transition Knowledge Graph** (not files, not document RAG). It runs both as a standalone CLI/MCP package and as a composable Effect v4 library (`packages/engram`) for multi-agent orchestrators.
 
-* **Rule 1: No O(N) Rewrites.** The system must NEVER require the LLM to rewrite or summarize a large document to update a single fact.
-* **Rule 2: O(1) State Lookups.** The LLM must be able to query the 'Compiled Truth' of an entity via a direct graph/tree lookup, completely independent of the conversation history.
-* **Rule 3: State Transitions (Deltas).** When the AI learns a new fact, it does not write text. It emits an explicit `Tool Call` (a transaction) to patch/update a specific node in the Cognitive State DB.
+## Core Architecture (3-Tier Storage + Multi-Agent Hub)
 
-## 3. The 3-Tier Architecture Requirements
-You must design "Project Engram" around these three distinct memory pillars:
+1. **Immutable Event Log (`events`)** — Append-only SHA-256 hash-chained ledger per namespace (`src/db/event-log.ts`). Tracks `agent_id`, `role`, and `task_id` (migration `013`).
+2. **Cognitive State Tree (`nodes`, `edges`, `node_history`, `nodes_fts`)** — Mutable "compiled truth" updated atomically via `mutate_state` / `link_entities` / `merge_nodes` with `BEGIN IMMEDIATE` locks, Tier 1 & Tier 2 dedup, conditional FTS5 triggers (`012`), and per-node history retention caps (`src/db/state-tree.ts`).
+3. **Semantic Vector Store (`embeddings`, `vec_embeddings`)** — Separate SQLite file (`engram-vec.db`) backed by `sqlite-vec` with batched auto-embedding and skip-unchanged guard (`src/db/vector-store.ts`).
+4. **Multi-Agent Coordination (`idempotency_keys`, `task_handoffs`, `usage_log`)** — Safe Remote MCP retry deduplication (`src/db/idempotency.ts`), structured cross-agent handoff packets (`src/db/handoffs.ts`), and per-agent token usage attribution (`src/db/usage-log.ts`).
 
-1.  **Immutable Event Log (The Subconscious / Append-Only):**
-    * Purpose: The permanent, unchangeable ledger of all conversations, actions, and temporal observations.
-    * Data Shape: Sequential JSON lines or a high-throughput time-series DB.
-2.  **The Cognitive State Tree (The Conscious / Mutable World State):**
-    * Purpose: The real-time "Current Truth" of all known entities (people, projects, concepts, rules).
-    * Data Shape: Nodes and Edges (Triplets: Subject - Predicate - Object) or a highly structured/indexed JSON Document DB.
-    * Behavior: Only updated via precise State Transition commands (Patching).
-3.  **Semantic Vector Store (The Intuition / Optional):**
-    * Purpose: For fuzzy searching unstructured nuances or context that don't fit perfectly into the strict State Tree.
+## Layered Structure
 
-## 4. Your Task (Action Items)
-Based on the exact philosophy and constraints above, please generate the following technical blueprints for Project Engram:
+| Layer | Location | Responsibility |
+| :--- | :--- | :--- |
+| **Transport Edge** | `src/index.ts`, `src/server.ts`, `src/api/index.ts`, `src/api/mcp-transport.ts` | Local `stdio` MCP (`engram mcp`), Remote Streamable HTTP MCP (`POST/GET/DELETE /mcp`), and Hono REST API (`/api/*`). |
+| **Auth & Caller Layer** | `src/auth/tokens.ts`, `src/auth/oauth.ts` | `~/.engram/tokens.yaml` per-agent token → `CallerContext` mapping + OAuth 2.1 (`/.well-known/*`, `/authorize`, `/token` with PKCE `S256`) + legacy `ENGRAM_API_TOKEN`. |
+| **Policy Seam (Effect v4)** | `src/policy/index.ts` | `PolicyHook` (`Context.Service("engram/PolicyHook")`) + `EngramPolicyError` (`SCOPE_DENIED`, `POLICY_DENIED`, `APPROVAL_REQUIRED`). Ships with `ScopeOnlyPolicyLive`; swap in `PolicyGateLive` without modifying Engram. |
+| **Effect Service Layer** | `src/effect/index.ts` | `EngramService` (`Context.Service("engram/EngramService")`) + `ToolRegistry` (`Layer.merge` pluggable `ToolModule`s for external `hub_*` orchestrator tools). |
+| **MCP Tools (10)** | `src/tools/*` | 7 core tools (`get_context`, `mutate_state`, `link_entities`, `query_engram`, `search_memory`, `log_event`, `merge_nodes`) + 3 multi-agent tools (`engram_context_brief`, `engram_handoff_pack`, `engram_pin_rule`). |
+| **Core Service & Engine** | `src/service.ts`, `src/engine/*` | Multi-scope conflict resolution (`scopes.ts`), context & brief builders (`context-builder.ts`), batched BFS (`graph-traversal.ts`), idempotent decay (`maintenance.ts`), Tier 1/2 dedup (`dedup.ts`, `dedup-scan.ts`), scope-isolated LRU cache (`cache.ts`). |
+| **SQLite Driver** | `src/db/driver.ts`, `src/db/index.ts` | Zero-native-compile `DbAdapter`: `bun:sqlite` (primary, auto-configures macOS Homebrew `libsqlite3.dylib` for `sqlite-vec`) + `node:sqlite` fallback. Zero `better-sqlite3` dependency. |
 
-1.  **Database Schema Design:**
-    * Define the ideal DB stack to achieve this separation.
-    * Provide the exact schema/models for both the `Event Log` and the `Cognitive State Tree`.
-2.  **Tool Call Specifications (JSON Schema):**
-    * Define the exact `function_calling` schemas the LLM will use to trigger State Transitions.
-    * Must include tools like: `mutate_state`, `link_entities`, `query_engram_tree`.
-3.  **Context Injection Flow (The Read Path):**
-    * Explain the lifecycle of a user query: How does the system fetch data from the State Tree and inject it into the LLM's prompt BEFORE generation, ensuring minimal latency?
-4.  **Conflict & Bloat Resolution:**
-    * How the architecture handles conflicting temporal information.
-    * Strategies to prune or archive inactive nodes from the "hot" state tree without losing them.
+## Development Commands
 
-## 5. Constraints
-* STRICTLY AVOID suggesting any file-based Markdown structure or traditional note-taking app approaches.
-* Focus heavily on minimal latency, JSON manipulation, Graph logic, and token-efficiency.
-* Output the response in a highly structured, engineering-focused technical specification format.
+```bash
+bun run typecheck          # tsc --noEmit (strict mode)
+bun run test               # bun test (all 22 unit + integration test files)
+npx vitest run             # verify Node.js + node:sqlite compatibility
+bun run build              # tsc + copy src/db/migrations -> dist/db/
+bun run bench              # run scripts/bench-perf.ts hot-path benchmarks
+bun dist/index.js doctor --remote   # verify driver, tokens.yaml, OAuth 2.1, /mcp
+bun dist/index.js serve             # launch Streamable HTTP /mcp + REST server
+```
+
+## Critical Invariants (DO NOT BREAK)
+
+1. **NEVER auto-run `VACUUM`:** `nodes_fts` is explicitly keyed by `nodes.rowid` (`012_conditional_fts_triggers.sql`). Running `VACUUM` can renumber implicit rowids and desync FTS triggers unless `nodes_fts` is rebuilt inside the same transaction.
+2. **Preserve `BEGIN IMMEDIATE` on all writes:** `StateTree.mutate()`, `StateTree.link()`, `StateTree.mergeNodes()`, and `EventLog.append()` must acquire write locks at transaction start (`txn.immediate()`) with `busy_timeout = 5000` to prevent `SQLITE_BUSY_SNAPSHOT` failures under concurrent Remote MCP writers.
+3. **Never decay or archive `rule` / `preference` nodes:** `src/engine/maintenance.ts` filters `type NOT IN ('rule', 'preference')` across decay, low-confidence archival, and orphan archival.
+4. **Multi-scope read priority:** `team:*` > `project:*` > custom > `global`, EXCEPT `type = 'rule'` pinned in `global` is always retained and ranked first in `buildContext` / `buildContextBrief` (exempt from `maxPerType`).
+5. **Keep `EngineCache` scope-isolated:** Context cache keys must use SHA-256 including sorted `readScopes`, and writes must invalidate both node IDs and target namespace.
+6. **Exact `changes()` under `bun:sqlite`:** `BunSqliteAdapter` queries `SELECT changes()` when `res.changes > 1` so FTS5 trigger shadow-table writes never inflate reported DML row counts.
+7. **Keep `src/public.ts` side-effect-free:** CLI entrypoint lives in `src/index.ts`; library consumers import `src/public.ts` (and subpath exports `./effect`, `./policy`, `./auth`, `./api`, `./mcp`, `./db`).

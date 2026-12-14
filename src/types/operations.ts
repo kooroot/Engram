@@ -79,6 +79,28 @@ export interface MutationResult {
   requested_name?: string;
 }
 
+export interface MutationAttribution {
+  source_agent?: string | null;
+  role?: string | null;
+  task_id?: string | null;
+}
+
+export type HandoffStatus = 'in_progress' | 'handoff' | 'review' | 'completed' | 'failed';
+
+export interface TaskHandoff {
+  id: string;
+  task_id: string;
+  namespace: string;
+  from_agent: string;
+  from_role: string | null;
+  to_role: string | null;
+  status: HandoffStatus;
+  summary: string;
+  artifacts: unknown[];
+  open_issues: unknown[];
+  created_at: string;
+}
+
 export interface LinkResult {
   op: string;
   edge_id: string;

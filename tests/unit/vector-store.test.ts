@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
-import Database from 'better-sqlite3';
+import { openDatabase, type DbAdapter } from '../../src/db/driver.js';
+import { VEC_MIGRATIONS } from '../../src/db/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { VectorStore } from '../../src/db/vector-store.js';
@@ -10,13 +11,13 @@ const TEST_DB_DIR = path.join(import.meta.dirname, '..', '.test-data');
 const TEST_DB_PATH = path.join(TEST_DB_DIR, 'test-vec.db');
 const DIM = 64;
 
-function setupDb(): Database.Database {
+function setupDb(): DbAdapter {
   fs.mkdirSync(TEST_DB_DIR, { recursive: true });
   if (fs.existsSync(TEST_DB_PATH)) fs.unlinkSync(TEST_DB_PATH);
-  const db = new Database(TEST_DB_PATH);
+  const db = openDatabase(TEST_DB_PATH);
   db.pragma('journal_mode = WAL');
   const migrationsDir = path.join(import.meta.dirname, '..', '..', 'src', 'db', 'migrations');
-  for (const file of ['004_init_vectors.sql', '006_add_vector_namespaces.sql']) {
+  for (const file of VEC_MIGRATIONS) {
     db.exec(fs.readFileSync(path.join(migrationsDir, file), 'utf-8'));
   }
   return db;
@@ -62,7 +63,7 @@ function randomVec(dim: number): Float32Array {
 }
 
 describe('VectorStore - Metadata Only', () => {
-  let db: Database.Database;
+  let db: DbAdapter;
   let store: VectorStore;
 
   beforeEach(() => {
@@ -117,7 +118,7 @@ describe('VectorStore - Metadata Only', () => {
 });
 
 describe('VectorStore - With sqlite-vec', () => {
-  let db: Database.Database;
+  let db: DbAdapter;
   let store: VectorStore;
 
   beforeEach(() => {

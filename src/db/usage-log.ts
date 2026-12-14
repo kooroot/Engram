@@ -1,4 +1,4 @@
-import type Database from 'better-sqlite3';
+import type { DbAdapter, DbStatement } from './driver.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 export interface UsageRecord {
@@ -10,6 +10,14 @@ export interface UsageRecord {
   estTokens: number;
   durationMs: number;
   ok: boolean;
+  agentId?: string | null;
+}
+
+export interface UsageByAgent {
+  agent_id: string;
+  calls: number;
+  tokens: number;
+  durationMs: number;
 }
 
 export interface UsageTotals {
@@ -40,14 +48,14 @@ export interface UsageByNamespace {
 const TOKENS_PER_CHAR = 1 / 3.3;
 
 export class UsageLog {
-  private insertStmt: Database.Statement;
-  private totalsStmt: Database.Statement;
-  private totalsNsStmt: Database.Statement;
+  private insertStmt: DbStatement;
+  private totalsStmt: DbStatement;
+  private totalsNsStmt: DbStatement;
 
-  constructor(private db: Database.Database) {
+  constructor(private db: DbAdapter) {
     this.insertStmt = db.prepare(`
-      INSERT INTO usage_log (ts, namespace, tool, input_chars, output_chars, est_tokens, duration_ms, ok)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO usage_log (ts, namespace, tool, input_chars, output_chars, est_tokens, duration_ms, ok, agent_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     this.totalsStmt = db.prepare(`
       SELECT COUNT(*) AS calls,
@@ -69,6 +77,7 @@ export class UsageLog {
         r.ts, r.namespace, r.tool,
         r.inputChars, r.outputChars, r.estTokens, r.durationMs,
         r.ok ? 1 : 0,
+        r.agentId ?? null,
       );
     } catch {
       // Never let usage tracking break a tool call.
@@ -116,6 +125,32 @@ export class UsageLog {
     return this.db.prepare(sql).all(sinceMs) as UsageByNamespace[];
   }
 
+  byAgent(sinceMs: number, namespace?: string): UsageByAgent[] {
+    const sql = namespace
+      ? `SELECT COALESCE(agent_id, 'unknown') AS agent_id, COUNT(*) AS calls,
+                COALESCE(SUM(est_tokens),0) AS tokens, COALESCE(SUM(duration_ms),0) AS duration_ms
+         FROM usage_log WHERE ts >= ? AND namespace = ?
+         GROUP BY agent_id ORDER BY tokens DESC`
+      : `SELECT COALESCE(agent_id, 'unknown') AS agent_id, COUNT(*) AS calls,
+                COALESCE(SUM(est_tokens),0) AS tokens, COALESCE(SUM(duration_ms),0) AS duration_ms
+         FROM usage_log WHERE ts >= ?
+         GROUP BY agent_id ORDER BY tokens DESC`;
+    const rows = (namespace
+      ? this.db.prepare(sql).all(sinceMs, namespace)
+      : this.db.prepare(sql).all(sinceMs)) as Array<{
+        agent_id: string;
+        calls: number;
+        tokens: number;
+        duration_ms: number;
+      }>;
+    return rows.map(r => ({
+      agent_id: r.agent_id,
+      calls: r.calls,
+      tokens: r.tokens,
+      durationMs: r.duration_ms,
+    }));
+  }
+
   /**
    * Lightweight per-row fetch for client-side analytics
    * (sessions, streaks, heatmap, etc.). Keep payload narrow.
@@ -148,38 +183,45 @@ export function withUsageTracking(
   server: McpServer,
   recordFn: (rec: UsageRecord) => void,
   namespace: string,
+  getAgentId?: () => string | undefined,
 ): McpServer {
   return new Proxy(server, {
     get(target, prop, receiver) {
       if (prop === 'registerTool') {
-        return function (name: string, schema: unknown, handler: (input: unknown) => Promise<unknown>) {
-          const wrapped = async (input: unknown) => {
+        return function (name: string, schema: unknown, handler: (input: unknown, extra?: unknown) => Promise<unknown>) {
+          const wrapped = async (input: unknown, extra?: unknown) => {
             const start = Date.now();
             const inputChars = safeStringify(input).length;
+            const resolvedNs = (input && typeof input === 'object' && typeof (input as { namespace?: unknown }).namespace === 'string')
+              ? (input as { namespace: string }).namespace
+              : namespace;
+            const agentId = getAgentId ? getAgentId() : undefined;
             try {
-              const result = await handler(input);
+              const result = await handler(input, extra);
               const outputChars = estimateOutputChars(result);
               recordFn({
                 ts: Date.now(),
-                namespace,
+                namespace: resolvedNs,
                 tool: name,
                 inputChars,
                 outputChars,
                 estTokens: Math.ceil((inputChars + outputChars) * TOKENS_PER_CHAR),
                 durationMs: Date.now() - start,
                 ok: true,
+                agentId,
               });
               return result;
             } catch (err) {
               recordFn({
                 ts: Date.now(),
-                namespace,
+                namespace: resolvedNs,
                 tool: name,
                 inputChars,
                 outputChars: 0,
                 estTokens: Math.ceil(inputChars * TOKENS_PER_CHAR),
                 durationMs: Date.now() - start,
                 ok: false,
+                agentId,
               });
               throw err;
             }

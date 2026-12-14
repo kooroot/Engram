@@ -137,7 +137,7 @@ export function importBundle(
 
   const targetNs = opts.targetNamespace ?? bundle.namespace;
   const strategy = opts.conflictStrategy ?? 'skip';
-  if (!/^[a-zA-Z0-9_\-.]+$/.test(targetNs)) {
+  if (!/^[a-zA-Z0-9_\-.:]+$/.test(targetNs)) {
     throw new Error(`Invalid target namespace format: ${targetNs}`);
   }
 

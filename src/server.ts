@@ -1,8 +1,15 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Config } from './config/index.js';
 import { createEngramCore, type EngramCore } from './service.js';
-import { registerAllTools } from './tools/index.js';
+import { registerEngramTools, type ToolModule } from './tools/index.js';
 import type { EmbeddingProvider } from './embeddings/index.js';
+import {
+  createLocalCallerContext,
+  ScopeOnlyPolicyService,
+  type CallerContext,
+  type PolicyHookService,
+} from './policy/index.js';
+import { ENGRAM_VERSION } from './version.js';
 
 export interface EngramServer {
   mcpServer: McpServer;
@@ -18,6 +25,74 @@ export interface EngramServer {
 
 export interface CreateServerOptions {
   embeddingProvider?: EmbeddingProvider;
+  caller?: CallerContext;
+  policy?: PolicyHookService;
+  extraModules?: ReadonlyArray<ToolModule>;
+}
+
+export function buildServerInstructions(hasSemanticSearch: boolean): string {
+  return `You are connected to Engram v2, an AI-native persistent multi-agent memory system.
+
+## Available Tools
+
+- **engram_context_brief**: One-shot first-turn brief (pinned global rules + latest task handoff + key project decisions).
+- **engram_handoff_pack**: Write or read structured task handoff packets across collaborating agents.
+- **engram_pin_rule**: Pin an invariant rule (confidence=1.0, exempt from confidence decay).
+- **get_context**: Fetch relevant context across one or more scopes (\`read_scopes\`) before responding.
+- **mutate_state**: Create, update, or delete entities (nodes) with optional \`namespace\`, \`task_id\`, \`idempotency_key\`.
+- **link_entities**: Create, modify, or remove relationships (edges) between entities.
+- **query_engram**: Look up entities by ID/name/type/task_id or traverse the knowledge graph.
+- **search_memory**: Semantic vector search across memory${hasSemanticSearch ? '' : ' (requires embedding provider)'}.
+- **log_event**: Append observations, actions, or events to the immutable event log.
+- **merge_nodes**: Consolidate duplicate entities while preserving edges and history.
+
+## Principles
+
+- At session start, call \`engram_context_brief\` (or \`get_context\`) to load rules, project decisions, and active handoffs.
+- Prefer updating existing nodes over creating duplicates.
+- Pass \`idempotency_key\` on write calls over Remote MCP so network retries never duplicate mutations.
+- Use \`engram_handoff_pack\` when transferring work between agents/roles.`;
+}
+
+/**
+ * Create a lightweight `McpServer` bound to a specific `CallerContext` and
+ * sharing an existing `EngramCore`. Used by both local `stdio` and Remote
+ * Streamable HTTP (`/mcp`) transports.
+ */
+export function createMcpServerForCaller(
+  core: EngramCore,
+  caller: CallerContext,
+  opts: {
+    policy?: PolicyHookService;
+    extraModules?: ReadonlyArray<ToolModule>;
+    trackUsage?: boolean;
+  } = {},
+): McpServer {
+  const hasSemanticSearch = core.embeddingProvider !== null && core.vectorStore.isVecEnabled;
+  const mcpServer = new McpServer(
+    {
+      name: 'engram',
+      version: ENGRAM_VERSION,
+    },
+    {
+      instructions: buildServerInstructions(hasSemanticSearch),
+    },
+  );
+
+  registerEngramTools(
+    mcpServer,
+    {
+      core,
+      getCaller: () => caller,
+      policy: opts.policy ?? ScopeOnlyPolicyService,
+    },
+    {
+      trackUsage: opts.trackUsage ?? true,
+      extraModules: opts.extraModules,
+    },
+  );
+
+  return mcpServer;
 }
 
 export function createEngramServer(
@@ -26,50 +101,11 @@ export function createEngramServer(
 ): EngramServer {
   // Reuse the shared core factory — embedding, vec, auto-embed hook all handled there
   const core = createEngramCore(config, { embeddingProvider: options.embeddingProvider });
-  const hasSemanticSearch = core.embeddingProvider !== null && core.vectorStore.isVecEnabled;
-
-  const mcpServer = new McpServer(
-    {
-      name: 'engram',
-      version: '0.1.0',
-    },
-    {
-      instructions: `You are connected to Engram, an AI-native persistent memory system.
-
-## Available Tools
-
-- **mutate_state**: Create, update, or delete entities (nodes) in the knowledge graph.
-- **link_entities**: Create, modify, or remove relationships (edges) between entities.
-- **query_engram**: Look up specific entities or traverse the knowledge graph.
-- **get_context**: Fetch relevant context for a topic — use this to recall memories before responding.
-- **log_event**: Record observations, actions, or events to the immutable event log.
-- **search_memory**: Semantic search across memory${hasSemanticSearch ? '' : ' (requires OPENAI_API_KEY)'}.
-
-## How to Use
-
-1. **Before responding**: Call \`get_context\` with the user's topic to recall relevant knowledge.
-2. **When learning new facts**: Use \`mutate_state\` to create or update entities.
-3. **When learning relationships**: Use \`link_entities\` to connect entities.
-4. **For audit trail**: Use \`log_event\` to record important observations.
-
-## Principles
-
-- Prefer updating existing nodes over creating duplicates.
-- Use short, standardized predicates for edges: works_on, knows, is_a, prefers, located_in, etc.
-- Include a \`summary\` field when creating nodes — it optimizes future context injection.
-- Set \`confidence\` below 1.0 for uncertain facts.`,
-    },
-  );
-
-  registerAllTools(
-    mcpServer,
-    core.eventLog,
-    core.stateTree,
-    core.vectorStore,
-    core.cache,
-    core.embeddingProvider,
-    { usageLog: core.usageLog, namespace: core.config.namespace },
-  );
+  const caller = options.caller ?? createLocalCallerContext(core.config.namespace);
+  const mcpServer = createMcpServerForCaller(core, caller, {
+    policy: options.policy,
+    extraModules: options.extraModules,
+  });
 
   return {
     mcpServer,

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import Database from 'better-sqlite3';
+import { openDatabase, type DbAdapter } from '../../src/db/driver.js';
+import { MAIN_MIGRATIONS } from '../../src/db/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventLog } from '../../src/db/event-log.js';
@@ -8,24 +9,21 @@ import { StateTree } from '../../src/db/state-tree.js';
 const TEST_DB_DIR = path.join(import.meta.dirname, '..', '.test-data');
 const TEST_DB_PATH = path.join(TEST_DB_DIR, 'test-merge.db');
 
-function setupDb(): Database.Database {
+function setupDb(): DbAdapter {
   fs.mkdirSync(TEST_DB_DIR, { recursive: true });
   if (fs.existsSync(TEST_DB_PATH)) fs.unlinkSync(TEST_DB_PATH);
-  const db = new Database(TEST_DB_PATH);
+  const db = openDatabase(TEST_DB_PATH);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   const dir = path.join(import.meta.dirname, '..', '..', 'src', 'db', 'migrations');
-  for (const f of [
-    '001_init_events.sql', '002_init_state_tree.sql', '003_init_node_history.sql',
-    '005_add_namespaces.sql', '007_add_fts5.sql', '008_namespace_scope_fixes.sql', '012_conditional_fts_triggers.sql',
-  ]) {
+  for (const f of MAIN_MIGRATIONS) {
     db.exec(fs.readFileSync(path.join(dir, f), 'utf-8'));
   }
   return db;
 }
 
 describe('mergeNodes', () => {
-  let db: Database.Database;
+  let db: DbAdapter;
   let tree: StateTree;
 
   beforeEach(() => {
@@ -191,7 +189,7 @@ describe('EventLog.append concurrency semantics (P6b)', () => {
   const fresh = () => {
     fs.mkdirSync(DIR, { recursive: true });
     for (const ext of ['', '-wal', '-shm']) if (fs.existsSync(P + ext)) fs.unlinkSync(P + ext);
-    const db = new Database(P);
+    const db = openDatabase(P);
     db.pragma('journal_mode = WAL');
     db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)');
     db.prepare('INSERT INTO t (v) VALUES (1)').run();
@@ -212,8 +210,8 @@ describe('EventLog.append concurrency semantics (P6b)', () => {
 
   it('DEFERRED read-then-write upgrade fails with SQLITE_BUSY_SNAPSHOT when a writer commits in between', () => {
     fresh();
-    const a = new Database(P); a.pragma('busy_timeout = 0');
-    const b = new Database(P); b.pragma('busy_timeout = 0');
+    const a = openDatabase(P); a.pragma('busy_timeout = 0');
+    const b = openDatabase(P); b.pragma('busy_timeout = 0');
     try {
       a.exec('BEGIN');                                  // DEFERRED — starts read-only
       a.prepare('SELECT v FROM t WHERE id = 1').get();  // take a read snapshot
@@ -230,8 +228,8 @@ describe('EventLog.append concurrency semantics (P6b)', () => {
 
   it('BEGIN IMMEDIATE takes the write lock up front, so the writer never hits the snapshot window', () => {
     fresh();
-    const a = new Database(P); a.pragma('busy_timeout = 0');
-    const b = new Database(P); b.pragma('busy_timeout = 0');
+    const a = openDatabase(P); a.pragma('busy_timeout = 0');
+    const b = openDatabase(P); b.pragma('busy_timeout = 0');
     try {
       a.exec('BEGIN IMMEDIATE');                         // acquire write lock at BEGIN
       // b is locked out with plain SQLITE_BUSY (not SNAPSHOT) — a contention that

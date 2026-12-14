@@ -8,7 +8,7 @@
  *
  * Usage: bun run scripts/compact-live-history.ts [keepN]   (default keepN=20)
  */
-import Database from 'better-sqlite3';
+import { openDatabase, type DbAdapter } from '../src/db/driver.js';
 import path from 'node:path';
 import os from 'node:os';
 import { runHistoryCompaction } from '../src/engine/maintenance.js';
@@ -24,13 +24,13 @@ if (!Number.isInteger(KEEP) || KEEP < 0) {
   process.exit(1);
 }
 
-function stats(db: Database.Database) {
+function stats(db: DbAdapter) {
   return db
     .prepare('SELECT COUNT(*) AS rows, COALESCE(SUM(length(properties)),0) AS bytes FROM node_history WHERE namespace = ?')
     .get(NS) as { rows: number; bytes: number };
 }
 
-const db = new Database(DB_PATH);
+const db = openDatabase(DB_PATH);
 db.pragma('busy_timeout = 10000'); // tolerate concurrent MCP-server writers
 
 const before = stats(db);

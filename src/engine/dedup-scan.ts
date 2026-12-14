@@ -26,7 +26,7 @@
  * would find is missed. Worst case degrades to O(n²) cheap set compares when
  * every name shares rare tokens; typical vocabularies are near-linear.
  */
-import type Database from 'better-sqlite3';
+import type { DbAdapter } from '../db/driver.js';
 import type { NodeRow } from '../types/index.js';
 import { makeProbe, matchProbes, type DedupProbe } from './dedup.js';
 
@@ -81,7 +81,7 @@ export interface DedupCluster {
  * lexical neighbors they each have.
  */
 export function findDedupClusters(
-  db: Database.Database,
+  db: DbAdapter,
   namespace: string,
   tier2?: Tier2Options,
 ): DedupCluster[] {
@@ -269,7 +269,7 @@ export interface DedupPassReport {
  * without performing any merges.
  */
 export function runDedupPass(
-  db: Database.Database,
+  db: DbAdapter,
   namespace: string,
   merge: (sourceId: string, targetId: string) => { merged_edges: number; dedup_edges: number },
   dryRun: boolean = false,

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import Database from 'better-sqlite3';
+import { openDatabase, type DbAdapter } from '../../src/db/driver.js';
+import { MAIN_MIGRATIONS } from '../../src/db/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventLog } from '../../src/db/event-log.js';
@@ -9,18 +10,18 @@ import { runHistoryCompaction } from '../../src/engine/maintenance.js';
 const TEST_DB_DIR = path.join(import.meta.dirname, '..', '.test-data');
 const TEST_DB_PATH = path.join(TEST_DB_DIR, 'test-state.db');
 
-function setupDb(): Database.Database {
+function setupDb(): DbAdapter {
   fs.mkdirSync(TEST_DB_DIR, { recursive: true });
   if (fs.existsSync(TEST_DB_PATH)) fs.unlinkSync(TEST_DB_PATH);
 
-  const db = new Database(TEST_DB_PATH);
+  const db = openDatabase(TEST_DB_PATH);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
 
   const migrationsDir = path.join(
     import.meta.dirname, '..', '..', 'src', 'db', 'migrations'
   );
-  for (const file of ['001_init_events.sql', '002_init_state_tree.sql', '003_init_node_history.sql', '005_add_namespaces.sql', '007_add_fts5.sql', '008_namespace_scope_fixes.sql', '012_conditional_fts_triggers.sql']) {
+  for (const file of MAIN_MIGRATIONS) {
     const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
     db.exec(sql);
   }
@@ -29,7 +30,7 @@ function setupDb(): Database.Database {
 }
 
 describe('StateTree - Node Operations', () => {
-  let db: Database.Database;
+  let db: DbAdapter;
   let eventLog: EventLog;
   let stateTree: StateTree;
 
@@ -266,7 +267,7 @@ describe('StateTree - Node Operations', () => {
 });
 
 describe('StateTree - Edge Operations', () => {
-  let db: Database.Database;
+  let db: DbAdapter;
   let eventLog: EventLog;
   let stateTree: StateTree;
 
@@ -519,7 +520,7 @@ describe('StateTree - Edge Operations', () => {
     // write lock upfront, not lazily. If mutate() were DEFERRED the BEGIN
     // would succeed and only the INSERT would fail, which is the race we're
     // trying to close.
-    const otherDb = new Database(TEST_DB_PATH);
+    const otherDb = openDatabase(TEST_DB_PATH);
     otherDb.pragma('busy_timeout = 0');
     db.pragma('busy_timeout = 0');
     otherDb.prepare('BEGIN IMMEDIATE').run();

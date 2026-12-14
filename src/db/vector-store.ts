@@ -1,7 +1,7 @@
-import type Database from 'better-sqlite3';
+import type { DbAdapter, DbStatement } from './driver.js';
 import { ulid } from 'ulid';
 
-type Stmt = Database.Statement;
+type Stmt = DbStatement;
 
 export interface VectorSearchResult {
   id: string;
@@ -9,6 +9,7 @@ export interface VectorSearchResult {
   source_id: string;
   text: string;
   distance: number;
+  namespace?: string;
 }
 
 export class VectorStore {
@@ -28,7 +29,7 @@ export class VectorStore {
   private hasVecStmt: Stmt | null = null;
 
   constructor(
-    private db: Database.Database,
+    private db: DbAdapter,
     dimension: number = 1536,
     namespace: string = 'default',
   ) {
@@ -46,48 +47,65 @@ export class VectorStore {
     this.getMetaByIdStmt = db.prepare('SELECT * FROM embeddings WHERE id = ? AND namespace = ?');
   }
 
-  enableVec(loadFn: (db: Database.Database) => void): boolean {
+  enableVec(loadFn: (db: DbAdapter) => void): boolean {
     try {
       loadFn(this.db);
-      this.db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS vec_embeddings USING vec0(
-          id TEXT PRIMARY KEY,
-          embedding float[${this.dimension}]
-        )
-      `);
-      this.insertVecStmt = this.db.prepare(
-        'INSERT INTO vec_embeddings (id, embedding) VALUES (?, ?)'
-      );
-      this.deleteVecStmt = this.db.prepare(
-        'DELETE FROM vec_embeddings WHERE id = ?'
-      );
-      this.hasVecStmt = this.db.prepare(
-        'SELECT 1 FROM vec_embeddings WHERE id = ? LIMIT 1'
-      );
-      // Namespace filter joins via embeddings metadata
-      this.searchAllStmt = this.db.prepare(`
-        SELECT v.id, v.distance
-        FROM vec_embeddings v
-        INNER JOIN embeddings e ON e.id = v.id
-        WHERE v.embedding MATCH ? AND k = ?
-          AND e.namespace = ?
-        ORDER BY v.distance ASC
-      `);
-      this.searchByTypeStmt = this.db.prepare(`
-        SELECT v.id, v.distance
-        FROM vec_embeddings v
-        INNER JOIN embeddings e ON e.id = v.id
-        WHERE v.embedding MATCH ? AND k = ?
-          AND e.source_type = ?
-          AND e.namespace = ?
-        ORDER BY v.distance ASC
-      `);
-      this.vecEnabled = true;
-      return true;
+      return this.prepareVecStatements();
     } catch {
       this.vecEnabled = false;
       return false;
     }
+  }
+
+  /**
+   * Attach to a DB connection where `sqlite-vec` was already loaded (used by
+   * lightweight `core.forNamespace(ns)` views sharing the same `vecDb`).
+   */
+  attachExistingVec(): boolean {
+    try {
+      return this.prepareVecStatements();
+    } catch {
+      this.vecEnabled = false;
+      return false;
+    }
+  }
+
+  private prepareVecStatements(): boolean {
+    this.db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS vec_embeddings USING vec0(
+        id TEXT PRIMARY KEY,
+        embedding float[${this.dimension}]
+      )
+    `);
+    this.insertVecStmt = this.db.prepare(
+      'INSERT INTO vec_embeddings (id, embedding) VALUES (?, ?)'
+    );
+    this.deleteVecStmt = this.db.prepare(
+      'DELETE FROM vec_embeddings WHERE id = ?'
+    );
+    this.hasVecStmt = this.db.prepare(
+      'SELECT 1 FROM vec_embeddings WHERE id = ? LIMIT 1'
+    );
+    // Namespace filter joins via embeddings metadata
+    this.searchAllStmt = this.db.prepare(`
+      SELECT v.id, v.distance
+      FROM vec_embeddings v
+      INNER JOIN embeddings e ON e.id = v.id
+      WHERE v.embedding MATCH ? AND k = ?
+        AND e.namespace = ?
+      ORDER BY v.distance ASC
+    `);
+    this.searchByTypeStmt = this.db.prepare(`
+      SELECT v.id, v.distance
+      FROM vec_embeddings v
+      INNER JOIN embeddings e ON e.id = v.id
+      WHERE v.embedding MATCH ? AND k = ?
+        AND e.source_type = ?
+        AND e.namespace = ?
+      ORDER BY v.distance ASC
+    `);
+    this.vecEnabled = true;
+    return true;
   }
 
   get isVecEnabled(): boolean {
@@ -201,6 +219,7 @@ export class VectorStore {
     embedding: Float32Array | number[];
     limit?: number;
     sourceType?: string;
+    namespaces?: readonly string[];
   }): VectorSearchResult[] {
     if (!this.vecEnabled) {
       return [];
@@ -211,6 +230,49 @@ export class VectorStore {
       : new Float32Array(params.embedding);
     const buffer = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
     const limit = params.limit ?? 5;
+
+    // Multi-scope path when caller passes multiple namespaces or wildcard '*'
+    const nsList = params.namespaces && params.namespaces.length > 0 ? params.namespaces : null;
+    if (nsList && (nsList.length > 1 || nsList[0] !== this.namespace)) {
+      const isWildcard = nsList.includes('*');
+      const hasType = Boolean(params.sourceType && params.sourceType !== 'all');
+      const whereParts = ['v.embedding MATCH ?', 'k = ?'];
+      const args: unknown[] = [buffer, limit];
+
+      if (hasType) {
+        whereParts.push('e.source_type = ?');
+        args.push(params.sourceType);
+      }
+      if (!isWildcard) {
+        const placeholders = nsList.map(() => '?').join(',');
+        whereParts.push(`e.namespace IN (${placeholders})`);
+        args.push(...nsList);
+      }
+
+      const rows = this.db.prepare(`
+        SELECT v.id, v.distance, e.source_type, e.source_id, e.text, e.namespace
+        FROM vec_embeddings v
+        INNER JOIN embeddings e ON e.id = v.id
+        WHERE ${whereParts.join(' AND ')}
+        ORDER BY v.distance ASC
+      `).all(...args) as Array<{
+        id: string;
+        distance: number;
+        source_type: string;
+        source_id: string;
+        text: string;
+        namespace: string;
+      }>;
+
+      return rows.map(r => ({
+        id: r.id,
+        source_type: r.source_type,
+        source_id: r.source_id,
+        text: r.text,
+        distance: r.distance,
+        namespace: r.namespace,
+      }));
+    }
 
     let results: Array<{ id: string; distance: number }>;
 
@@ -230,6 +292,7 @@ export class VectorStore {
         source_type: string;
         source_id: string;
         text: string;
+        namespace?: string;
       } | undefined;
       if (meta) {
         output.push({
@@ -238,6 +301,7 @@ export class VectorStore {
           source_id: meta.source_id,
           text: meta.text,
           distance: row.distance,
+          namespace: meta.namespace ?? this.namespace,
         });
       }
     }

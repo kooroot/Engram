@@ -1,4 +1,5 @@
-import type { Node, Edge } from '../types/index.js';
+import type { Node, Edge, TaskHandoff } from '../types/index.js';
+import { isPinnedGlobalRule, scopePriority } from './scopes.js';
 
 export interface ContextBuildOptions {
   maxTokens: number;
@@ -55,19 +56,27 @@ export function buildContext(
   const opts = { ...DEFAULT_OPTIONS, ...options };
   const maxChars = Math.floor(opts.maxTokens * 3.3);
 
-  // Sort nodes by confidence (highest first), then recency
+  // Sort pinned global rules first, then by confidence (highest first),
+  // scope priority (team > project > custom > global), then recency.
   const sorted = [...nodes].sort((a, b) => {
+    const aPinned = isPinnedGlobalRule(a) ? 1 : 0;
+    const bPinned = isPinnedGlobalRule(b) ? 1 : 0;
+    if (bPinned !== aPinned) return bPinned - aPinned;
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+    const spDiff = scopePriority(b.namespace) - scopePriority(a.namespace);
+    if (spDiff !== 0) return spDiff;
     return b.updated_at.localeCompare(a.updated_at);
   });
 
   // Per-type cap: keep the top-N highest-confidence nodes of each type so a
   // single over-represented type (e.g. many near-duplicate decisions) can't
-  // crowd out the rest before the char-budget loop even runs.
+  // crowd out the rest before the char-budget loop even runs. Pinned rules
+  // are exempt so invariant constraints are never silently dropped.
   const selected = (opts.maxPerType && opts.maxPerType > 0)
     ? (() => {
         const perType = new Map<string, number>();
         return sorted.filter((node) => {
+          if (isPinnedGlobalRule(node)) return true;
           const n = (perType.get(node.type) ?? 0) + 1;
           perType.set(node.type, n);
           return n <= opts.maxPerType!;
@@ -188,4 +197,122 @@ function formatNode(
  */
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 3.3);
+}
+
+export interface ContextBriefInput {
+  project?: string;
+  taskId?: string;
+  scopes: readonly string[];
+  rules: Node[];
+  preferences: Node[];
+  projectNodes: Node[];
+  latestHandoff: TaskHandoff | null;
+  maxTokens?: number;
+}
+
+/**
+ * Assemble a compact first-turn agent briefing (`engram_context_brief`)
+ * inside a strict token budget:
+ *   1. Global pinned rules & preferences (highest priority)
+ *   2. Active task handoff packet (if any)
+ *   3. Project status, key decisions, and insights
+ */
+export function buildContextBrief(input: ContextBriefInput): string {
+  const maxTokens = input.maxTokens ?? 1500;
+  const maxChars = Math.floor(maxTokens * 3.3);
+  const parts: string[] = [];
+  let usedChars = 0;
+
+  const pushIfFits = (block: string, required = false): boolean => {
+    const sep = parts.length > 0 ? 2 : 0;
+    if (usedChars + sep + block.length <= maxChars) {
+      parts.push(block);
+      usedChars += sep + block.length;
+      return true;
+    }
+    if (required && maxChars - usedChars - sep > 40) {
+      const slice = block.slice(0, Math.max(20, maxChars - usedChars - sep - 15)) + '\n...(truncated)';
+      parts.push(slice);
+      usedChars += sep + slice.length;
+      return true;
+    }
+    return false;
+  };
+
+  const headerBits = ['# Engram Context Brief'];
+  if (input.project) headerBits.push(`project: ${input.project}`);
+  if (input.taskId) headerBits.push(`task: ${input.taskId}`);
+  headerBits.push(`scopes: ${input.scopes.join(', ')}`);
+  pushIfFits(headerBits.join(' | '), true);
+
+  // 1. Pinned rules & preferences
+  const pinnedLines: string[] = [];
+  for (const r of input.rules) {
+    const body = r.summary ?? JSON.stringify(r.properties);
+    pinnedLines.push(`- [RULE] **${r.name}**: ${body}`);
+  }
+  for (const p of input.preferences) {
+    const body = p.summary ?? JSON.stringify(p.properties);
+    pinnedLines.push(`- [PREF] **${p.name}**: ${body}`);
+  }
+  if (pinnedLines.length > 0) {
+    pushIfFits(`## Global Rules & Preferences\n${pinnedLines.join('\n')}`, true);
+  }
+
+  // 2. Latest Task Handoff
+  if (input.latestHandoff) {
+    const h = input.latestHandoff;
+    const hLines = [
+      `## Latest Handoff (task: ${h.task_id})`,
+      `status: ${h.status} | from: ${h.from_agent}${h.from_role ? ` (${h.from_role})` : ''}${h.to_role ? ` -> ${h.to_role}` : ''} | at: ${h.created_at}`,
+      h.summary,
+    ];
+    if (h.artifacts.length > 0) {
+      hLines.push(`artifacts: ${JSON.stringify(h.artifacts)}`);
+    }
+    if (h.open_issues.length > 0) {
+      hLines.push(`open_issues: ${JSON.stringify(h.open_issues)}`);
+    }
+    pushIfFits(hLines.join('\n'), true);
+  }
+
+  // 3. Project nodes (prioritize project, decision, insight, fact)
+  if (input.projectNodes.length > 0) {
+    const typeRank = (t: string): number => {
+      if (t === 'project') return 4;
+      if (t === 'decision') return 3;
+      if (t === 'insight') return 2;
+      if (t === 'fact') return 1;
+      return 0;
+    };
+    const ordered = [...input.projectNodes].sort((a, b) => {
+      const tr = typeRank(b.type) - typeRank(a.type);
+      if (tr !== 0) return tr;
+      if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+      return b.updated_at.localeCompare(a.updated_at);
+    });
+
+    const nodeLines: string[] = ['## Project Decisions & Context'];
+    let addedAny = false;
+    for (const node of ordered) {
+      const body = node.summary ?? JSON.stringify(node.properties);
+      const line = `- [${node.type}] **${node.name}**: ${body}`;
+      const candidate = [...nodeLines, line].join('\n');
+      if (usedChars + 2 + candidate.length > maxChars) {
+        if (addedAny) break;
+        continue;
+      }
+      nodeLines.push(line);
+      addedAny = true;
+    }
+    if (addedAny) {
+      pushIfFits(nodeLines.join('\n'));
+    }
+  }
+
+  if (parts.length <= 1) {
+    return `${parts[0] ?? '# Engram Context Brief'}\n\nNo rules, handoffs, or project context found for scopes: ${input.scopes.join(', ')}.`;
+  }
+
+  return parts.join('\n\n');
 }

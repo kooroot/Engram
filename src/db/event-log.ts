@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import type Database from 'better-sqlite3';
+import type { DbAdapter, DbStatement } from './driver.js';
 import type { Event, EventType, EventSource, EventRow } from '../types/index.js';
 import { eventFromRow } from '../types/index.js';
 
-type Stmt = Database.Statement;
+type Stmt = DbStatement;
 
 export class EventLog {
   private namespace: string;
@@ -15,20 +15,25 @@ export class EventLog {
   private queryBySessionStmt: Stmt;
   private queryRecentStmt: Stmt;
   private verifyAllStmt: Stmt;
+  private queryByTaskStmt: Stmt;
+  private queryByAgentStmt: Stmt;
   private appendTxn: (params: {
     type: EventType;
     source: EventSource;
     session_id?: string;
     content: Record<string, unknown>;
     state_ref?: string[];
+    agent_id?: string | null;
+    role?: string | null;
+    task_id?: string | null;
   }) => Event;
 
-  constructor(private db: Database.Database, namespace: string = 'default') {
+  constructor(private db: DbAdapter, namespace: string = 'default') {
     this.namespace = namespace;
 
     this.insertStmt = db.prepare(`
-      INSERT INTO events (type, source, session_id, content, state_ref, checksum, namespace)
-      VALUES (@type, @source, @session_id, @content, @state_ref, @checksum, @namespace)
+      INSERT INTO events (type, source, session_id, content, state_ref, checksum, namespace, agent_id, role, task_id)
+      VALUES (@type, @source, @session_id, @content, @state_ref, @checksum, @namespace, @agent_id, @role, @task_id)
     `);
 
     // All reads scoped by namespace so per-namespace checksum chains stay independent
@@ -38,6 +43,8 @@ export class EventLog {
     this.queryBySessionStmt = db.prepare('SELECT * FROM events WHERE session_id = ? AND namespace = ? ORDER BY id ASC');
     this.queryRecentStmt = db.prepare('SELECT * FROM events WHERE namespace = ? ORDER BY id DESC LIMIT ?');
     this.verifyAllStmt = db.prepare('SELECT * FROM events WHERE namespace = ? ORDER BY id ASC');
+    this.queryByTaskStmt = db.prepare('SELECT * FROM events WHERE task_id = ? AND namespace = ? ORDER BY id DESC LIMIT ?');
+    this.queryByAgentStmt = db.prepare('SELECT * FROM events WHERE agent_id = ? AND namespace = ? ORDER BY id DESC LIMIT ?');
 
     // C2 fix: Atomic read-last-checksum + insert prevents race conditions.
     // .immediate: acquire the write lock at BEGIN. This txn reads the last
@@ -46,7 +53,7 @@ export class EventLog {
     // read→write upgrade with SQLITE_BUSY_SNAPSHOT — which busy_timeout does NOT
     // retry. Standalone append() (e.g. the MCP log_event tool) thus stays safe
     // with multiple clients on one DB file. When append() runs nested inside a
-    // mutate/link/merge IMMEDIATE txn, better-sqlite3 uses a SAVEPOINT and
+    // mutate/link/merge IMMEDIATE txn, the driver uses a SAVEPOINT and
     // ignores the mode, so that path is unchanged.
     this.appendTxn = db.transaction((params: {
       type: EventType;
@@ -54,6 +61,9 @@ export class EventLog {
       session_id?: string;
       content: Record<string, unknown>;
       state_ref?: string[];
+      agent_id?: string | null;
+      role?: string | null;
+      task_id?: string | null;
     }): Event => {
       const contentStr = JSON.stringify(params.content);
       const stateRefStr = params.state_ref ? JSON.stringify(params.state_ref) : null;
@@ -73,6 +83,9 @@ export class EventLog {
         state_ref: stateRefStr,
         checksum,
         namespace: this.namespace,
+        agent_id: params.agent_id ?? null,
+        role: params.role ?? null,
+        task_id: params.task_id ?? null,
       });
 
       const row = this.getByIdStmt.get(result.lastInsertRowid, this.namespace) as EventRow;
@@ -86,6 +99,9 @@ export class EventLog {
     session_id?: string;
     content: Record<string, unknown>;
     state_ref?: string[];
+    agent_id?: string | null;
+    role?: string | null;
+    task_id?: string | null;
   }): Event {
     return this.appendTxn(params);
   }
@@ -107,6 +123,16 @@ export class EventLog {
 
   queryRecent(limit: number = 50): Event[] {
     const rows = this.queryRecentStmt.all(this.namespace, limit) as EventRow[];
+    return rows.map(eventFromRow);
+  }
+
+  queryByTask(taskId: string, limit: number = 50): Event[] {
+    const rows = this.queryByTaskStmt.all(taskId, this.namespace, limit) as EventRow[];
+    return rows.map(eventFromRow);
+  }
+
+  queryByAgent(agentId: string, limit: number = 50): Event[] {
+    const rows = this.queryByAgentStmt.all(agentId, this.namespace, limit) as EventRow[];
     return rows.map(eventFromRow);
   }
 
