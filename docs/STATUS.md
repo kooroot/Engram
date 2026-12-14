@@ -1,7 +1,7 @@
-# Engram — Project Status Report (`v2.0.0`)
+# Engram — Project Status Report (`v2.0.1`)
 
 **Date:** 2026-12-15
-**Version:** `@kooroot/engram@2.0.0`
+**Version:** `@kooroot/engram@2.0.1`
 **Repo:** https://github.com/kooroot/Engram
 
 ---
@@ -45,13 +45,13 @@ Engram v2 upgrades the battle-tested v0.5.4 local 3-tier knowledge graph engine 
 
 ---
 
-## Codebase Inventory (`v2.0.0`)
+## Codebase Inventory (`v2.0.1`)
 
 | Dimension | Value |
 | :--- | :--- |
-| TypeScript source files (`src/`) | **76** (~17,000 LOC) |
-| SQL migrations (`src/db/migrations/`) | **14** (`001`–`014`) |
-| Test files (`tests/`) | **22** (**264 passing tests**, 0 failures on both Bun and Node) |
+| TypeScript source files (`src/`) | **77** (~17,200 LOC) |
+| SQL migrations (`src/db/migrations/`) | **15** (`001`–`015`) |
+| Test files (`tests/`) | **23** (**269 passing tests**, 0 failures on both Bun and Node) |
 | MCP tools | **10** (7 upgraded core tools + `engram_context_brief`, `engram_handoff_pack`, `engram_pin_rule`) |
 | REST endpoints | **22** (14 read/ops + 8 v2 write/handoff/brief/pin-rule/usage + OAuth 2.1 + `/mcp`) |
 | Runtime SQLite driver | Native `bun:sqlite` (with automatic macOS custom libsqlite3 detection for `sqlite-vec`) + `node:sqlite` fallback; `better-sqlite3` removed |
@@ -94,4 +94,4 @@ Engram v2 upgrades the battle-tested v0.5.4 local 3-tier knowledge graph engine 
 1. **No automatic `VACUUM`:** `nodes_fts` is rowid-keyed to `nodes.rowid` (`012_conditional_fts_triggers.sql`). Never run `VACUUM` without rebuilding `nodes_fts` in the same transaction.
 2. **Concurrent write safety:** `StateTree.mutate()`, `StateTree.link()`, `StateTree.mergeNodes()`, and `EventLog.append()` all acquire write locks upfront via `BEGIN IMMEDIATE` + `busy_timeout = 5000` (with nested `SAVEPOINT` support on both `bun:sqlite` and `node:sqlite`).
 3. **Rule & Preference preservation:** `runMaintenance()` explicitly skips `type IN ('rule', 'preference')` during confidence decay, low-confidence archival, and orphan archival.
-4. **Scope & Session security:** Bound `tokens.yaml` / OAuth 2.1 tokens cannot have `agent_id` spoofed via HTTP headers; stateful `/mcp` sessions validate `ownerAgentId === caller.agentId` on every request; `PolicyHook` gates every read/write scope boundary.
+4. **Scope & Session security:** Bound `tokens.yaml` / OAuth 2.1 tokens cannot have `agent_id` spoofed via HTTP headers; stateful `/mcp` sessions validate `ownerAgentId === caller.agentId` AND flow per-request `CallerContext` (`X-Engram-Task-Id`) via `AsyncLocalStorage`; `engram_context_brief`, `/api/brief`, and `EngramService.contextBrief` fail closed (`SCOPE_DENIED`) when zero scopes are authorized; OAuth tokens (`015_oauth_tokens.sql`) persist as SHA-256 digests with single-use rotating `refresh_token`; interactive `/authorize` fails closed (`503`) on public URLs without `ENGRAM_OAUTH_APPROVAL_SECRET`; `POST /register` restricts `redirect_uris` to `https://` or loopback HTTP and enforces `maxDynamicClients` & `maxPendingAuth` caps.

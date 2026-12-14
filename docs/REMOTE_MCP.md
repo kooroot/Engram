@@ -64,8 +64,8 @@ Endpoints exposed:
 | `POST / GET / DELETE /mcp` | Streamable HTTP MCP (stateful sessions via `Mcp-Session-Id` + stateless fallback) |
 | `GET /.well-known/oauth-protected-resource` | RFC 9728 Protected Resource Metadata |
 | `GET /.well-known/oauth-authorization-server` | RFC 8414 Authorization Server Metadata (PKCE `S256`) |
-| `GET / POST /authorize` | OAuth 2.1 authorization endpoint (interactive consent or `ENGRAM_OAUTH_AUTO_APPROVE=1`) |
-| `POST /token` | OAuth 2.1 token exchange (`authorization_code` + PKCE `S256`, `client_credentials`) |
+| `GET / POST /authorize` | OAuth 2.1 authorization endpoint (PKCE `S256`; **Fail-Closed `503`** on public URLs unless `ENGRAM_OAUTH_APPROVAL_SECRET` or explicit `ENGRAM_OAUTH_AUTO_APPROVE=1` is set) |
+| `POST /token` | OAuth 2.1 token exchange (`authorization_code` + PKCE `S256`, single-use rotating `refresh_token`, `client_credentials`); SHA-256 digests persisted in SQLite `oauth_tokens` across restarts |
 | `GET /api/health` | Liveness & version check (`auth` exempt) |
 | `GET /api/usage` | Per-tool and per-agent (`by_agent`) usage metrics |
 | `POST /api/mutate`, `/api/link`, `/api/log`, `/api/handoff`, `/api/brief`, `/api/pin-rule` | HTTP write & orchestration endpoints (PolicyHook enforced) |

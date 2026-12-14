@@ -11,6 +11,7 @@ import { getInstructionStatuses } from './agent-instructions.js';
 
 import { openDatabase, getSqliteDriverInfo } from '../db/driver.js';
 import { loadTokensFile, resolveTokensFilePath } from '../auth/tokens.js';
+import { isPublicNonLoopbackUrl } from '../auth/oauth.js';
 
 type CheckStatus = 'ok' | 'warn' | 'fail';
 interface CheckResult {
@@ -463,6 +464,33 @@ async function checkRemoteAuth(dataDir: string): Promise<CheckResult[]> {
       detail: 'no tokens.yaml and no ENGRAM_API_TOKEN (server runs unauthenticated!)',
       fix: 'Create ~/.engram/tokens.yaml before exposing /mcp over a public tunnel.',
     });
+  }
+
+  const publicUrl = process.env['ENGRAM_PUBLIC_URL'];
+  if (publicUrl && isPublicNonLoopbackUrl(publicUrl)) {
+    const hasApprovalSecret = Boolean(process.env['ENGRAM_OAUTH_APPROVAL_SECRET']);
+    const hasAutoApprove = process.env['ENGRAM_OAUTH_AUTO_APPROVE'] === '1';
+    if (!hasApprovalSecret && !hasAutoApprove) {
+      checks.push({
+        status: 'fail',
+        label: 'oauth approval guard',
+        detail: `ENGRAM_PUBLIC_URL (${publicUrl}) set without ENGRAM_OAUTH_APPROVAL_SECRET — /authorize is fail-closed`,
+        fix: 'Set ENGRAM_OAUTH_APPROVAL_SECRET in your environment before connecting OAuth 2.1 clients.',
+      });
+    } else if (hasApprovalSecret) {
+      checks.push({
+        status: 'ok',
+        label: 'oauth approval guard',
+        detail: 'ENGRAM_OAUTH_APPROVAL_SECRET configured for public /authorize',
+      });
+    } else {
+      checks.push({
+        status: 'warn',
+        label: 'oauth approval guard',
+        detail: 'ENGRAM_OAUTH_AUTO_APPROVE=1 active on a public URL',
+        fix: 'Prefer ENGRAM_OAUTH_APPROVAL_SECRET over ENGRAM_OAUTH_AUTO_APPROVE=1 on public endpoints.',
+      });
+    }
   }
 
   const hasCloudflared = await hasCommand('cloudflared');

@@ -1,13 +1,100 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getContextBrief } from '../service.js';
-import { authorizeCaller } from '../policy/index.js';
-import { buildHierarchyScopes } from '../engine/scopes.js';
 import {
+  authorizeCaller,
+  EngramPolicyError,
+  type CallerContext,
+  type PolicyHookService,
+} from '../policy/index.js';
+import { buildHierarchyScopes, normalizeReadScopes } from '../engine/scopes.js';
+import {
+  assertValidNamespace,
   formatToolError,
-  resolveReadScopes,
   type ToolRuntimeContext,
 } from './context.js';
+
+export interface BriefScopeResolutionInput {
+  readonly policy: PolicyHookService;
+  readonly caller: CallerContext;
+  readonly defaultNamespace: string;
+  readonly project?: string;
+  readonly task_id?: string;
+  readonly read_scopes?: readonly string[];
+}
+
+/**
+ * Shared Fail-Closed scope resolution & authorization for `engram_context_brief`
+ * (MCP tool) and `POST /api/brief` (REST).
+ *
+ * - Explicit `read_scopes`: authorizes every requested scope; any denial fails closed.
+ * - Inferred hierarchy (`global` + `project:<x>` or caller default): gracefully omits
+ *   `'global'` only when another scope IS authorized. If zero scopes are authorized
+ *   (e.g. `['global']` alone with no global read grant), explicitly throws `SCOPE_DENIED`.
+ */
+export async function resolveAndAuthorizeBriefScopes(
+  opts: BriefScopeResolutionInput,
+): Promise<string[]> {
+  const { policy, caller, defaultNamespace, project, task_id, read_scopes } = opts;
+
+  const explicitRequest = Boolean(read_scopes && read_scopes.length > 0);
+  let effectiveScopes: string[];
+
+  if (explicitRequest) {
+    for (const s of read_scopes!) {
+      if (s !== '*') assertValidNamespace(s);
+    }
+    effectiveScopes = normalizeReadScopes(defaultNamespace, read_scopes);
+    await authorizeCaller(policy, caller, 'engram_context_brief', {
+      project,
+      task_id,
+      read_scopes: effectiveScopes,
+    });
+    return effectiveScopes;
+  }
+
+  if (project) {
+    effectiveScopes = buildHierarchyScopes({
+      project,
+      fallbackNamespace: caller.defaultNamespace ?? defaultNamespace,
+    });
+  } else {
+    const nonWildcard = caller.readScopes.filter(s => s !== '*');
+    const base = nonWildcard.length > 0 && !caller.readScopes.some(s => s.endsWith('*'))
+      ? normalizeReadScopes(defaultNamespace, nonWildcard)
+      : [caller.defaultNamespace ?? defaultNamespace];
+    effectiveScopes = base.includes('global') ? base : ['global', ...base];
+  }
+
+  const authorized: string[] = [];
+  let deferredGlobalError: unknown = null;
+
+  for (const scope of effectiveScopes) {
+    try {
+      await authorizeCaller(policy, caller, 'engram_context_brief', {
+        project,
+        task_id,
+        read_scopes: [scope],
+      });
+      authorized.push(scope);
+    } catch (err) {
+      if (scope !== 'global') throw err;
+      deferredGlobalError = err;
+    }
+  }
+
+  // Fail-closed: if `effectiveScopes` contained only 'global' (or nothing passed),
+  // never fall back to unauthorized scopes — rethrow SCOPE_DENIED explicitly.
+  if (authorized.length === 0) {
+    if (deferredGlobalError) throw deferredGlobalError;
+    throw new EngramPolicyError({
+      code: 'SCOPE_DENIED',
+      message: `Agent '${caller.agentId}' has no authorized read scopes for engram_context_brief`,
+    });
+  }
+
+  return authorized;
+}
 
 export function registerContextBrief(server: McpServer, ctx: ToolRuntimeContext): void {
   server.registerTool('engram_context_brief', {
@@ -27,44 +114,14 @@ export function registerContextBrief(server: McpServer, ctx: ToolRuntimeContext)
   }, async ({ project, task_id, max_tokens, read_scopes }) => {
     try {
       const caller = ctx.getCaller();
-      let effectiveScopes: string[];
-      if (read_scopes && read_scopes.length > 0) {
-        effectiveScopes = resolveReadScopes(ctx, { read_scopes }).scopes;
-      } else if (project) {
-        effectiveScopes = buildHierarchyScopes({
-          project,
-          fallbackNamespace: caller.defaultNamespace ?? ctx.core.config.namespace,
-        });
-      } else {
-        const base = resolveReadScopes(ctx, {}).scopes;
-        effectiveScopes = base.includes('global') ? base : ['global', ...base];
-      }
-
-      // Authorize every scope we intend to read (or filter gracefully to authorized scopes when hierarchy was inferred)
-      const explicitRequest = Boolean(read_scopes && read_scopes.length > 0);
-      if (explicitRequest) {
-        await authorizeCaller(ctx.policy, caller, 'engram_context_brief', {
-          project,
-          task_id,
-          read_scopes: effectiveScopes,
-        });
-      } else {
-        // Check authorization per inferred scope; require at least the primary project/default scope
-        const authorized: string[] = [];
-        for (const scope of effectiveScopes) {
-          try {
-            await authorizeCaller(ctx.policy, caller, 'engram_context_brief', {
-              project,
-              task_id,
-              read_scopes: [scope],
-            });
-            authorized.push(scope);
-          } catch (err) {
-            if (scope !== 'global') throw err;
-          }
-        }
-        effectiveScopes = authorized.length > 0 ? authorized : effectiveScopes;
-      }
+      const effectiveScopes = await resolveAndAuthorizeBriefScopes({
+        policy: ctx.policy,
+        caller,
+        defaultNamespace: ctx.core.config.namespace,
+        project,
+        task_id,
+        read_scopes,
+      });
 
       const brief = getContextBrief(ctx.core, {
         project,

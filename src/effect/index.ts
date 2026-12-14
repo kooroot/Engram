@@ -42,6 +42,7 @@ import {
 } from '../policy/index.js';
 import type { ToolModule } from '../tools/context.js';
 import { assertValidNamespace } from '../tools/context.js';
+import { resolveAndAuthorizeBriefScopes } from '../tools/context-brief.js';
 
 export {
   PolicyHook,
@@ -353,18 +354,30 @@ export function buildEngramService(
 
     contextBrief: (caller, input = {}) =>
       Effect.gen(function* () {
-        const readScopes = input.read_scopes && input.read_scopes.length > 0
-          ? input.read_scopes
-          : undefined;
-        if (readScopes) {
-          yield* policy.authorize(caller, 'engram_context_brief', { ...input, read_scopes: readScopes });
-        }
+        const scopes = yield* Effect.tryPromise({
+          try: () => resolveAndAuthorizeBriefScopes({
+            policy,
+            caller,
+            defaultNamespace: core.config.namespace,
+            project: input.project,
+            task_id: input.task_id,
+            read_scopes: input.read_scopes,
+          }),
+          catch: (err): EngramOperationError =>
+            err instanceof EngramPolicyError
+              || (err && typeof err === 'object' && (err as { _tag?: unknown })._tag === 'EngramPolicyError')
+              ? (err as EngramPolicyError)
+              : new EngramError({
+                  code: 'CONTEXT_BRIEF_FAILED',
+                  message: err instanceof Error ? err.message : String(err),
+                }),
+        });
         return yield* wrapSync('CONTEXT_BRIEF_FAILED', () =>
           getContextBrief(core, {
             project: input.project,
             taskId: input.task_id ?? caller.taskId,
             maxTokens: input.max_tokens,
-            readScopes: readScopes ?? [...caller.readScopes],
+            readScopes: scopes,
           }),
         );
       }),

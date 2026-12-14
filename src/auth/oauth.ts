@@ -1,17 +1,24 @@
 /**
  * Minimal OAuth 2.1 server for Remote MCP custom connectors
- * (OpenAI Dots, Claude Duet, Manus 2.0; plan §4.1, Phase 2).
+ * (OpenAI Dots, Claude Duet, Manus 2.0; plan §4.1, Phase 2 + v2.0.1 hardening).
  *
  * Implements:
  *   - GET  /.well-known/oauth-protected-resource  (RFC 9728)
  *   - GET  /.well-known/oauth-authorization-server (RFC 8414)
- *   - GET  /authorize  &  POST /authorize          (PKCE S256)
- *   - POST /token                                  (authorization_code + client_credentials)
- *   - POST /register                               (RFC 7591, opt-in)
+ *   - GET  /authorize  &  POST /authorize          (PKCE S256, Fail-Closed on public URL without approvalSecret)
+ *   - POST /token                                  (authorization_code + rotating refresh_token + client_credentials)
+ *   - POST /register                               (RFC 7591, opt-in, strict redirect_uri scheme validation & client cap)
+ *
+ * Access & rotating refresh tokens are persisted as SHA-256 digests in SQLite
+ * (`oauth_tokens`, migration 015) whenever `db` is supplied so server restarts
+ * never disconnect cloud MCP connectors.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { CallerContext } from '../policy/index.js';
+import type { DbAdapter } from '../db/driver.js';
+import { OAuthTokenStore, type StoredOAuthToken } from '../db/oauth-tokens.js';
+import { log } from '../logger.js';
 import {
   sha256Digest,
   timingSafeDigestEqual,
@@ -27,13 +34,6 @@ interface AuthCodeRecord {
   expiresAt: number;
 }
 
-interface AccessTokenRecord {
-  tokenDigest: Buffer;
-  caller: CallerContext;
-  clientId: string;
-  expiresAt: number;
-}
-
 interface PendingConsent {
   nonce: string;
   clientId: string;
@@ -46,19 +46,29 @@ interface PendingConsent {
 export interface OAuthServerOptions {
   defaultNamespace: string;
   clients: ReadonlyArray<OAuthClientConfig>;
+  /** SQLite adapter for persistent `oauth_tokens` storage across restarts (falls back to memory if omitted). */
+  db?: DbAdapter;
   /** Public base URL (e.g. "https://engram.example.com"). Falls back to request origin. */
   publicUrl?: string;
   /** Access token lifetime in seconds (default 86400 = 24h). */
   tokenTtlSeconds?: number;
+  /** Rotating refresh token lifetime in seconds (default 2592000 = 30d). */
+  refreshTokenTtlSeconds?: number;
   /** Auth code lifetime in seconds (default 300 = 5m). */
   codeTtlSeconds?: number;
   /** Auto-approve pre-registered clients on GET /authorize (useful for tests/private tunnels). */
   autoApprove?: boolean;
-  /** Optional operator approval secret required on interactive POST /authorize. */
+  /** Operator approval secret required on interactive POST /authorize (mandatory on public URLs unless autoApprove=true). */
   approvalSecret?: string;
   /** Enable RFC 7591 dynamic client registration (`POST /register`). Default false. */
   dynamicRegistration?: boolean;
+  /** Maximum dynamically registered clients allowed via `POST /register`. Default 50. */
+  maxDynamicClients?: number;
+  /** Maximum pending consent forms / auth codes held in memory at once. Default 500. */
+  maxPendingAuth?: number;
 }
+
+const MAX_REDIRECT_URIS_PER_CLIENT = 10;
 
 function base64UrlSha256(verifier: string): string {
   return createHash('sha256').update(verifier, 'ascii').digest('base64url');
@@ -76,47 +86,157 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === 'localhost'
+    || h === '127.0.0.1'
+    || h === '::1'
+    || h === '[::1]'
+    || h === '0.0.0.0'
+    || h.endsWith('.localhost');
+}
+
+/** True when a configured URL points to a non-loopback public host. */
+export function isPublicNonLoopbackUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return !isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * RFC 7591 / OAuth 2.1 strict redirect URI validation:
+ * allows ONLY `https://` (non-empty host) or loopback `http://127.0.0.1|localhost|[::1]`.
+ * Rejects fragments (`#`), embedded credentials, and dangerous schemes (`javascript:`, `data:`, etc.).
+ */
+export function isAllowedRedirectUri(raw: string): boolean {
+  if (!raw || raw.length > 2048) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.hash !== '') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (!parsed.hostname) return false;
+
+  if (parsed.protocol === 'https:') return true;
+  if (parsed.protocol === 'http:') {
+    const h = parsed.hostname.toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  }
+  return false;
+}
+
 export class OAuth2Server {
   private readonly clients = new Map<string, OAuthClientConfig>();
+  private readonly dynamicClientIds = new Set<string>();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
-  private readonly accessTokens = new Map<string, AccessTokenRecord>();
   private readonly pendingConsents = new Map<string, PendingConsent>();
+  // In-memory fallback stores used only when `opts.db` is omitted
+  private readonly memAccessTokens = new Map<string, StoredOAuthToken>();
+  private readonly memRefreshTokens = new Map<string, StoredOAuthToken>();
+  private readonly tokenStore: OAuthTokenStore | null;
+
   private readonly tokenTtlMs: number;
+  private readonly refreshTokenTtlMs: number;
   private readonly codeTtlMs: number;
   private readonly defaultNamespace: string;
   private readonly publicUrl?: string;
   private readonly autoApprove: boolean;
   private readonly approvalSecret?: string;
   private readonly dynamicRegistration: boolean;
+  private readonly maxDynamicClients: number;
+  private readonly maxPendingAuth: number;
+  readonly isAuthorizeFailClosed: boolean;
 
   constructor(opts: OAuthServerOptions) {
     this.defaultNamespace = opts.defaultNamespace;
     this.publicUrl = opts.publicUrl?.replace(/\/+$/, '');
     this.tokenTtlMs = (opts.tokenTtlSeconds ?? 86_400) * 1000;
+    this.refreshTokenTtlMs = (opts.refreshTokenTtlSeconds ?? 30 * 86_400) * 1000;
     this.codeTtlMs = (opts.codeTtlSeconds ?? 300) * 1000;
     this.autoApprove = opts.autoApprove ?? (process.env['ENGRAM_OAUTH_AUTO_APPROVE'] === '1');
     this.approvalSecret = opts.approvalSecret ?? process.env['ENGRAM_OAUTH_APPROVAL_SECRET'];
     this.dynamicRegistration = opts.dynamicRegistration
       ?? (process.env['ENGRAM_OAUTH_DYNAMIC_REGISTRATION'] === '1');
+    this.maxDynamicClients = opts.maxDynamicClients ?? 50;
+    this.maxPendingAuth = opts.maxPendingAuth ?? 500;
+    this.tokenStore = opts.db ? new OAuthTokenStore(opts.db) : null;
 
     for (const client of opts.clients) {
       this.clients.set(client.client_id, client);
+    }
+
+    // Fail-closed guard: when exposed on a public non-loopback URL with OAuth
+    // interactive consent, require ENGRAM_OAUTH_APPROVAL_SECRET so third parties
+    // cannot simply click "Approve" in a browser to mint tokens.
+    const isPublic = isPublicNonLoopbackUrl(this.publicUrl);
+    this.isAuthorizeFailClosed = isPublic && !this.approvalSecret && !this.autoApprove;
+    if (this.isAuthorizeFailClosed) {
+      log.warn('oauth_authorize_fail_closed', {
+        publicUrl: this.publicUrl,
+        hint: 'Set ENGRAM_OAUTH_APPROVAL_SECRET to enable interactive /authorize on a public URL.',
+      });
+    } else if (isPublic && this.autoApprove) {
+      log.warn('oauth_auto_approve_on_public_url', {
+        publicUrl: this.publicUrl,
+        hint: 'ENGRAM_OAUTH_AUTO_APPROVE=1 is active on a public URL — ensure network-level access control.',
+      });
     }
   }
 
   /** Resolve a Bearer access token minted by `/token` into its `CallerContext`. */
   resolveAccessToken(token: string): CallerContext | null {
-    const now = Date.now();
     const digest = sha256Digest(token);
     const key = digest.toString('hex');
-    const record = this.accessTokens.get(key);
+
+    if (this.tokenStore) {
+      const record = this.tokenStore.get(key, 'access');
+      if (!record) return null;
+      if (!timingSafeDigestEqual(Buffer.from(record.tokenDigestHex, 'hex'), digest)) return null;
+      return record.caller;
+    }
+
+    const record = this.memAccessTokens.get(key);
     if (!record) return null;
-    if (record.expiresAt <= now) {
-      this.accessTokens.delete(key);
+    if (record.expiresAt <= Date.now()) {
+      this.memAccessTokens.delete(key);
       return null;
     }
-    if (!timingSafeDigestEqual(record.tokenDigest, digest)) return null;
+    if (!timingSafeDigestEqual(Buffer.from(record.tokenDigestHex, 'hex'), digest)) return null;
     return record.caller;
+  }
+
+  private saveToken(record: StoredOAuthToken): void {
+    if (this.tokenStore) {
+      this.tokenStore.save(record);
+      return;
+    }
+    if (record.kind === 'access') {
+      this.memAccessTokens.set(record.tokenDigestHex, record);
+    } else {
+      this.memRefreshTokens.set(record.tokenDigestHex, record);
+    }
+  }
+
+  private consumeRefreshToken(token: string): StoredOAuthToken | null {
+    const digest = sha256Digest(token);
+    const key = digest.toString('hex');
+
+    if (this.tokenStore) {
+      return this.tokenStore.consume(key, 'refresh');
+    }
+
+    const record = this.memRefreshTokens.get(key);
+    this.memRefreshTokens.delete(key);
+    if (!record || record.expiresAt <= Date.now()) return null;
+    if (!timingSafeDigestEqual(Buffer.from(record.tokenDigestHex, 'hex'), digest)) return null;
+    return record;
   }
 
   private callerForClient(client: OAuthClientConfig): CallerContext {
@@ -138,32 +258,57 @@ export class OAuth2Server {
     return timingSafeDigestEqual(expected, sha256Digest(providedSecret));
   }
 
-  private issueAccessToken(client: OAuthClientConfig): {
+  private issueTokenResponse(
+    client: OAuthClientConfig,
+    opts: { includeRefresh: boolean; callerOverride?: CallerContext },
+  ): {
     access_token: string;
     token_type: 'Bearer';
     expires_in: number;
     scope: string;
+    refresh_token?: string;
   } {
     this.sweepExpired();
-    const token = generateToken('eng_oa');
-    const digest = sha256Digest(token);
-    const caller = this.callerForClient(client);
-    this.accessTokens.set(digest.toString('hex'), {
-      tokenDigest: digest,
-      caller,
+    const now = Date.now();
+    const caller = opts.callerOverride ?? this.callerForClient(client);
+
+    const accessToken = generateToken('eng_oa');
+    const accessDigestHex = sha256Digest(accessToken).toString('hex');
+    this.saveToken({
+      tokenDigestHex: accessDigestHex,
+      kind: 'access',
       clientId: client.client_id,
-      expiresAt: Date.now() + this.tokenTtlMs,
+      caller,
+      expiresAt: now + this.tokenTtlMs,
     });
+
+    let refreshToken: string | undefined;
+    if (opts.includeRefresh) {
+      refreshToken = generateToken('eng_or');
+      const refreshDigestHex = sha256Digest(refreshToken).toString('hex');
+      this.saveToken({
+        tokenDigestHex: refreshDigestHex,
+        kind: 'refresh',
+        clientId: client.client_id,
+        caller,
+        expiresAt: now + this.refreshTokenTtlMs,
+      });
+    }
+
     return {
-      access_token: token,
+      access_token: accessToken,
       token_type: 'Bearer',
       expires_in: Math.floor(this.tokenTtlMs / 1000),
       scope: [...new Set([...caller.readScopes, ...caller.writeScopes])].join(' '),
+      ...(refreshToken ? { refresh_token: refreshToken } : {}),
     };
   }
 
-  private issueAuthCode(client: OAuthClientConfig, redirectUri: string, codeChallenge: string): string {
+  private issueAuthCode(client: OAuthClientConfig, redirectUri: string, codeChallenge: string): string | null {
     this.sweepExpired();
+    if (this.authCodes.size >= this.maxPendingAuth) {
+      return null;
+    }
     const code = generateToken('eng_code');
     this.authCodes.set(code, {
       code,
@@ -179,8 +324,13 @@ export class OAuth2Server {
   private sweepExpired(): void {
     const now = Date.now();
     for (const [k, v] of this.authCodes) if (v.expiresAt <= now) this.authCodes.delete(k);
-    for (const [k, v] of this.accessTokens) if (v.expiresAt <= now) this.accessTokens.delete(k);
     for (const [k, v] of this.pendingConsents) if (v.expiresAt <= now) this.pendingConsents.delete(k);
+    if (this.tokenStore) {
+      this.tokenStore.pruneExpired(now);
+    } else {
+      for (const [k, v] of this.memAccessTokens) if (v.expiresAt <= now) this.memAccessTokens.delete(k);
+      for (const [k, v] of this.memRefreshTokens) if (v.expiresAt <= now) this.memRefreshTokens.delete(k);
+    }
   }
 
   private issuerFor(reqUrl: string): string {
@@ -211,29 +361,50 @@ export class OAuth2Server {
         token_endpoint: `${issuer}/token`,
         ...(this.dynamicRegistration ? { registration_endpoint: `${issuer}/register` } : {}),
         response_types_supported: ['code'],
-        grant_types_supported: ['authorization_code', 'client_credentials'],
+        grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials'],
         code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
       });
     });
 
-    // Optional RFC 7591 Dynamic Client Registration (explicit opt-in)
+    // Optional RFC 7591 Dynamic Client Registration (explicit opt-in + strict validation + cap)
     app.post('/register', async (c) => {
       if (!this.dynamicRegistration) {
         return c.json({ error: 'registration_disabled', error_description: 'Dynamic client registration is disabled' }, 403);
       }
+      if (this.dynamicClientIds.size >= this.maxDynamicClients) {
+        return c.json({
+          error: 'too_many_clients',
+          error_description: `Dynamic client limit (${this.maxDynamicClients}) reached`,
+        }, 429);
+      }
+
       let body: Record<string, unknown>;
       try {
         body = await c.req.json();
       } catch {
         return c.json({ error: 'invalid_client_metadata' }, 400);
       }
-      const redirectUris = Array.isArray(body['redirect_uris'])
-        ? body['redirect_uris'].filter((u): u is string => typeof u === 'string')
-        : [];
-      if (redirectUris.length === 0) {
-        return c.json({ error: 'invalid_redirect_uri', error_description: 'redirect_uris required' }, 400);
+
+      const rawUris = body['redirect_uris'];
+      if (!Array.isArray(rawUris) || rawUris.length === 0 || rawUris.length > MAX_REDIRECT_URIS_PER_CLIENT) {
+        return c.json({
+          error: 'invalid_redirect_uri',
+          error_description: `redirect_uris must be an array of 1..${MAX_REDIRECT_URIS_PER_CLIENT} URIs`,
+        }, 400);
       }
+
+      const redirectUris: string[] = [];
+      for (const item of rawUris) {
+        if (typeof item !== 'string' || !isAllowedRedirectUri(item)) {
+          return c.json({
+            error: 'invalid_redirect_uri',
+            error_description: 'redirect_uris must use https:// or loopback http://127.0.0.1|localhost without fragments',
+          }, 400);
+        }
+        redirectUris.push(item);
+      }
+
       const clientId = generateToken('eng_cli');
       const clientName = typeof body['client_name'] === 'string'
         ? body['client_name'].replace(/[^a-zA-Z0-9_\-.]/g, '-').slice(0, 48)
@@ -247,17 +418,25 @@ export class OAuth2Server {
         write_scopes: [this.defaultNamespace],
       };
       this.clients.set(clientId, newClient);
+      this.dynamicClientIds.add(clientId);
       return c.json({
         client_id: clientId,
         redirect_uris: redirectUris,
         token_endpoint_auth_method: 'none',
-        grant_types: ['authorization_code'],
+        grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
       }, 201);
     });
 
-    // OAuth 2.1 Authorization Endpoint (PKCE S256 mandatory)
+    // OAuth 2.1 Authorization Endpoint (PKCE S256 mandatory + public fail-closed)
     app.get('/authorize', (c) => {
+      if (this.isAuthorizeFailClosed) {
+        return c.json({
+          error: 'server_configuration_error',
+          error_description: 'Interactive /authorize is disabled on a public URL without ENGRAM_OAUTH_APPROVAL_SECRET',
+        }, 503);
+      }
+
       const responseType = c.req.query('response_type');
       const clientId = c.req.query('client_id') ?? '';
       const redirectUri = c.req.query('redirect_uri') ?? '';
@@ -281,10 +460,18 @@ export class OAuth2Server {
 
       if (this.autoApprove) {
         const code = this.issueAuthCode(client, redirectUri, codeChallenge);
+        if (!code) {
+          return c.json({ error: 'temporarily_unavailable', error_description: 'Too many pending authorization requests' }, 429);
+        }
         const target = new URL(redirectUri);
         target.searchParams.set('code', code);
         if (state) target.searchParams.set('state', state);
         return c.redirect(target.toString(), 302);
+      }
+
+      this.sweepExpired();
+      if (this.pendingConsents.size >= this.maxPendingAuth) {
+        return c.json({ error: 'temporarily_unavailable', error_description: 'Too many pending authorization requests' }, 429);
       }
 
       // Interactive operator consent form
@@ -320,6 +507,13 @@ export class OAuth2Server {
     });
 
     app.post('/authorize', async (c) => {
+      if (this.isAuthorizeFailClosed) {
+        return c.json({
+          error: 'server_configuration_error',
+          error_description: 'Interactive /authorize is disabled on a public URL without ENGRAM_OAUTH_APPROVAL_SECRET',
+        }, 503);
+      }
+
       const form = await c.req.parseBody();
       const nonce = String(form['nonce'] ?? '');
       const decision = String(form['decision'] ?? '');
@@ -347,6 +541,9 @@ export class OAuth2Server {
       }
 
       const code = this.issueAuthCode(client, consent.redirectUri, consent.codeChallenge);
+      if (!code) {
+        return c.json({ error: 'temporarily_unavailable', error_description: 'Too many pending authorization requests' }, 429);
+      }
       target.searchParams.set('code', code);
       return c.redirect(target.toString(), 302);
     });
@@ -415,7 +612,23 @@ export class OAuth2Server {
           return c.json({ error: 'invalid_grant', error_description: 'PKCE verification failed' }, 400);
         }
 
-        return c.json(this.issueAccessToken(client));
+        return c.json(this.issueTokenResponse(client, { includeRefresh: true }));
+      }
+
+      if (grantType === 'refresh_token') {
+        if (!this.verifyClientSecret(client, params['client_secret'])) {
+          return c.json({ error: 'invalid_client' }, 401);
+        }
+        const refreshTok = params['refresh_token'] ?? '';
+        if (!refreshTok) {
+          return c.json({ error: 'invalid_request', error_description: 'refresh_token required' }, 400);
+        }
+        const record = this.consumeRefreshToken(refreshTok);
+        if (!record || record.clientId !== client.client_id) {
+          return c.json({ error: 'invalid_grant', error_description: 'Invalid, expired, or already used refresh_token' }, 400);
+        }
+        // Issue a fresh access token AND rotate the refresh token (single-use per OAuth 2.1)
+        return c.json(this.issueTokenResponse(client, { includeRefresh: true, callerOverride: record.caller }));
       }
 
       if (grantType === 'client_credentials') {
@@ -425,7 +638,7 @@ export class OAuth2Server {
         if (!this.verifyClientSecret(client, params['client_secret'])) {
           return c.json({ error: 'invalid_client' }, 401);
         }
-        return c.json(this.issueAccessToken(client));
+        return c.json(this.issueTokenResponse(client, { includeRefresh: false }));
       }
 
       return c.json({ error: 'unsupported_grant_type' }, 400);

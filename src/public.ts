@@ -68,6 +68,8 @@ export { VectorStore } from './db/vector-store.js';
 export { UsageLog, withUsageTracking } from './db/usage-log.js';
 export { IdempotencyStore, IdempotencyConflictError } from './db/idempotency.js';
 export { HandoffStore } from './db/handoffs.js';
+export { OAuthTokenStore } from './db/oauth-tokens.js';
+export type { OAuthTokenKind, StoredOAuthToken } from './db/oauth-tokens.js';
 
 // Engine
 export { EngineCache } from './engine/cache.js';
@@ -103,7 +105,7 @@ export {
   resolveTokensFilePath,
 } from './auth/tokens.js';
 export type { TokenEntryConfig, OAuthClientConfig, TokensFileConfig } from './auth/tokens.js';
-export { OAuth2Server } from './auth/oauth.js';
+export { OAuth2Server, isAllowedRedirectUri, isPublicNonLoopbackUrl } from './auth/oauth.js';
 export type { OAuthServerOptions } from './auth/oauth.js';
 
 // Effect v4 service layer & ToolRegistry

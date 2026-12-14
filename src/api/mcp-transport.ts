@@ -6,6 +6,7 @@
  * identically across Bun (`Bun.serve`) and Node (`@hono/node-server`) with
  * zero Node-specific stream shims.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Context as HonoContext } from 'hono';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -47,6 +48,7 @@ function isInitializeMessage(body: unknown): boolean {
 
 export class StreamableMcpRouter {
   private readonly sessions = new Map<string, McpSessionEntry>();
+  private readonly requestCallerStorage = new AsyncLocalStorage<CallerContext>();
   private readonly maxSessions: number;
   private readonly sessionIdleMs: number;
 
@@ -116,13 +118,19 @@ export class StreamableMcpRouter {
       this.sessions.set(sessionId, existing);
 
       if (method === 'DELETE') {
-        const res = await existing.transport.handleRequest(c.req.raw);
+        const res = await this.requestCallerStorage.run(caller, () =>
+          existing.transport.handleRequest(c.req.raw),
+        );
         this.sessions.delete(sessionId);
         try { await existing.server.close(); } catch { /* ignore */ }
         return res;
       }
 
-      return existing.transport.handleRequest(c.req.raw);
+      // Flow the current HTTP request's CallerContext (e.g. updated X-Engram-Task-Id)
+      // through AsyncLocalStorage so stateful sessions never use a stale initialize-time snapshot.
+      return this.requestCallerStorage.run(caller, () =>
+        existing.transport.handleRequest(c.req.raw),
+      );
     }
 
     // No session ID
@@ -159,10 +167,15 @@ export class StreamableMcpRouter {
     // Stateful initialize request (default unless explicitly configured stateless)
     if (!this.opts.stateless && isInitializeMessage(parsedBody)) {
       this.evictStale();
-      const server = createMcpServerForCaller(this.opts.core, caller, {
-        policy: this.opts.policy,
-        extraModules: this.opts.extraModules,
-      });
+      const initCaller = caller;
+      const server = createMcpServerForCaller(
+        this.opts.core,
+        () => this.requestCallerStorage.getStore() ?? initCaller,
+        {
+          policy: this.opts.policy,
+          extraModules: this.opts.extraModules,
+        },
+      );
 
       const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
@@ -182,7 +195,9 @@ export class StreamableMcpRouter {
       });
 
       await server.connect(transport);
-      return transport.handleRequest(c.req.raw, { parsedBody });
+      return this.requestCallerStorage.run(caller, () =>
+        transport.handleRequest(c.req.raw, { parsedBody }),
+      );
     }
 
     // Stateless request (or stateless mode enabled)

@@ -55,19 +55,21 @@ export function buildServerInstructions(hasSemanticSearch: boolean): string {
 }
 
 /**
- * Create a lightweight `McpServer` bound to a specific `CallerContext` and
+ * Create a lightweight `McpServer` bound to a `CallerContext` (or dynamic
+ * per-request `() => CallerContext` resolver, e.g. `AsyncLocalStorage`) and
  * sharing an existing `EngramCore`. Used by both local `stdio` and Remote
  * Streamable HTTP (`/mcp`) transports.
  */
 export function createMcpServerForCaller(
   core: EngramCore,
-  caller: CallerContext,
+  callerOrGetter: CallerContext | (() => CallerContext),
   opts: {
     policy?: PolicyHookService;
     extraModules?: ReadonlyArray<ToolModule>;
     trackUsage?: boolean;
   } = {},
 ): McpServer {
+  const getCaller = typeof callerOrGetter === 'function' ? callerOrGetter : () => callerOrGetter;
   const hasSemanticSearch = core.embeddingProvider !== null && core.vectorStore.isVecEnabled;
   const mcpServer = new McpServer(
     {
@@ -83,7 +85,7 @@ export function createMcpServerForCaller(
     mcpServer,
     {
       core,
-      getCaller: () => caller,
+      getCaller,
       policy: opts.policy ?? ScopeOnlyPolicyService,
     },
     {

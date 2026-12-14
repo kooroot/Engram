@@ -26,6 +26,7 @@ import { OAuth2Server } from '../auth/oauth.js';
 import { StreamableMcpRouter } from './mcp-transport.js';
 import { normalizeOperations } from '../tools/mutate-state.js';
 import { normalizeLinkOps } from '../tools/link-entities.js';
+import { resolveAndAuthorizeBriefScopes } from '../tools/context-brief.js';
 import { IdempotencyConflictError } from '../db/idempotency.js';
 import type { ToolModule } from '../tools/index.js';
 
@@ -180,8 +181,14 @@ export interface ApiOptions {
   publicUrl?: string;
   /** Auto-approve pre-registered OAuth 2.1 clients on GET /authorize. */
   oauthAutoApprove?: boolean;
-  /** Enable RFC 7591 dynamic client registration (`POST /register`). */
+  /** Operator approval secret for interactive POST /authorize (mandatory on public URLs unless oauthAutoApprove=true). */
+  oauthApprovalSecret?: string;
+  /** Enable RFC 7591 dynamic client registration (`POST /register`). Default false. */
   oauthDynamicRegistration?: boolean;
+  /** Max dynamically registered OAuth clients (`POST /register`). Default 50. */
+  oauthMaxDynamicClients?: number;
+  /** Max in-memory pending consent/code entries before 429. Default 500. */
+  oauthMaxPendingAuth?: number;
   /** Force stateless MCP mode on `/mcp`. Default false (supports both stateful sessions and stateless calls). */
   mcpStateless?: boolean;
   /** Force JSON responses for Streamable HTTP MCP instead of SSE. Default true. */
@@ -256,9 +263,13 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   const oauthServer = new OAuth2Server({
     defaultNamespace: defaultCore.config.namespace,
     clients: tokensConfig?.oauth_clients ?? [],
+    db: defaultCore.db,
     publicUrl: opts.publicUrl ?? process.env['ENGRAM_PUBLIC_URL'],
     autoApprove: opts.oauthAutoApprove,
+    approvalSecret: opts.oauthApprovalSecret,
     dynamicRegistration: opts.oauthDynamicRegistration,
+    maxDynamicClients: opts.oauthMaxDynamicClients,
+    maxPendingAuth: opts.oauthMaxPendingAuth,
   });
 
   const resolver = new CallerResolver({
@@ -575,16 +586,21 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
         return c.json({ error: message }, 400);
       }
 
-      if (body.read_scopes) {
-        await authorizeCaller(policy, caller, 'engram_context_brief', body);
-      }
+      const effectiveScopes = await resolveAndAuthorizeBriefScopes({
+        policy,
+        caller,
+        defaultNamespace: core.config.namespace,
+        project: body.project,
+        task_id: body.task_id,
+        read_scopes: body.read_scopes,
+      });
       const brief = svc.getContextBrief(core, {
         project: body.project,
         taskId: body.task_id ?? caller.taskId,
         maxTokens: body.max_tokens,
-        readScopes: body.read_scopes,
+        readScopes: effectiveScopes,
       });
-      return c.json({ brief });
+      return c.json({ brief, read_scopes: effectiveScopes });
     });
 
   // ─── Write API: Mutate / Link / Log / Pin Rule (Phase 4) ───

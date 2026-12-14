@@ -1,6 +1,6 @@
 {
   "name": "@kooroot/engram",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "AI-native persistent multi-agent memory hub — knowledge graph, Remote Streamable HTTP MCP, Effect v4 service layer, CLI + REST.",
   "type": "module",
   "main": "dist/public.js",

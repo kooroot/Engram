@@ -9,14 +9,14 @@
 1. **Immutable Event Log (`events`)** — Append-only SHA-256 hash-chained ledger per namespace (`src/db/event-log.ts`). Tracks `agent_id`, `role`, and `task_id` (migration `013`).
 2. **Cognitive State Tree (`nodes`, `edges`, `node_history`, `nodes_fts`)** — Mutable "compiled truth" updated atomically via `mutate_state` / `link_entities` / `merge_nodes` with `BEGIN IMMEDIATE` locks, Tier 1 & Tier 2 dedup, conditional FTS5 triggers (`012`), and per-node history retention caps (`src/db/state-tree.ts`).
 3. **Semantic Vector Store (`embeddings`, `vec_embeddings`)** — Separate SQLite file (`engram-vec.db`) backed by `sqlite-vec` with batched auto-embedding and skip-unchanged guard (`src/db/vector-store.ts`).
-4. **Multi-Agent Coordination (`idempotency_keys`, `task_handoffs`, `usage_log`)** — Safe Remote MCP retry deduplication (`src/db/idempotency.ts`), structured cross-agent handoff packets (`src/db/handoffs.ts`), and per-agent token usage attribution (`src/db/usage-log.ts`).
+4. **Multi-Agent Coordination (`idempotency_keys`, `task_handoffs`, `usage_log`, `oauth_tokens`)** — Safe Remote MCP retry deduplication (`src/db/idempotency.ts`), structured cross-agent handoff packets (`src/db/handoffs.ts`), per-agent token usage attribution (`src/db/usage-log.ts`), and SQLite-persisted hashed OAuth 2.1 access/rotating refresh tokens (`src/db/oauth-tokens.ts`, migration `015`).
 
 ## Layered Structure
 
 | Layer | Location | Responsibility |
 | :--- | :--- | :--- |
 | **Transport Edge** | `src/index.ts`, `src/server.ts`, `src/api/index.ts`, `src/api/mcp-transport.ts` | Local `stdio` MCP (`engram mcp`), Remote Streamable HTTP MCP (`POST/GET/DELETE /mcp`), and Hono REST API (`/api/*`). |
-| **Auth & Caller Layer** | `src/auth/tokens.ts`, `src/auth/oauth.ts` | `~/.engram/tokens.yaml` per-agent token → `CallerContext` mapping + OAuth 2.1 (`/.well-known/*`, `/authorize`, `/token` with PKCE `S256`) + legacy `ENGRAM_API_TOKEN`. |
+| **Auth & Caller Layer** | `src/auth/tokens.ts`, `src/auth/oauth.ts`, `src/db/oauth-tokens.ts` | `~/.engram/tokens.yaml` per-agent token → `CallerContext` mapping + SQLite-persisted OAuth 2.1 (`/.well-known/*`, `/authorize` fail-closed on public URL without secret, `/token` PKCE `S256` + rotating `refresh_token`, strict `/register` URI validation & caps). |
 | **Policy Seam (Effect v4)** | `src/policy/index.ts` | `PolicyHook` (`Context.Service("engram/PolicyHook")`) + `EngramPolicyError` (`SCOPE_DENIED`, `POLICY_DENIED`, `APPROVAL_REQUIRED`). Ships with `ScopeOnlyPolicyLive`; swap in `PolicyGateLive` without modifying Engram. |
 | **Effect Service Layer** | `src/effect/index.ts` | `EngramService` (`Context.Service("engram/EngramService")`) + `ToolRegistry` (`Layer.merge` pluggable `ToolModule`s for external `hub_*` orchestrator tools). |
 | **MCP Tools (10)** | `src/tools/*` | 7 core tools (`get_context`, `mutate_state`, `link_entities`, `query_engram`, `search_memory`, `log_event`, `merge_nodes`) + 3 multi-agent tools (`engram_context_brief`, `engram_handoff_pack`, `engram_pin_rule`). |
