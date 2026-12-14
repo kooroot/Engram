@@ -533,31 +533,45 @@ export class StateTree {
             // probe cache, so steady-state cost per candidate is a string compare
             // instead of normalize+tokenize regex work per row.
             const incomingProbe = makeProbeCached(op.name);
+            const exactOnly = op.type === 'rule' || op.type === 'preference';
 
-            let dedupMatch: { row: NodeRow; reason: MatchReason } | null = null;
-            for (const cand of candidatesFor(op.type)) {
-              const m = matchProbes(incomingProbe, makeProbeCached(cand.name));
-              if (m) {
-                // Hydrate the full row only on match (the scan itself is narrow).
-                const row = this.getNodeByIdStmt.get(cand.id, this.namespace) as NodeRow | undefined;
-                if (row) { dedupMatch = { row, reason: m.reason }; break; }
+            type BestCand = { id: string; reason: MatchReason; score: number };
+            let bestCand: BestCand | null = null;
+            const pickBetter = (current: BestCand | null, id: string, name: string): BestCand | null => {
+              const m = matchProbes(incomingProbe, makeProbeCached(name));
+              if (!m) return current;
+              if (exactOnly && m.reason !== 'exact') return current;
+              // At create-time, require exact match or high similarity (>= 0.65)
+              // so distinct concepts with partial token overlap don't silently clobber each other.
+              if (m.reason !== 'exact' && m.score < 0.65) return current;
+              if (
+                !current
+                || (m.reason === 'exact' && current.reason !== 'exact')
+                || (m.reason === current.reason && m.score > current.score)
+              ) {
+                return { id, reason: m.reason, score: m.score };
               }
+              return current;
+            };
+
+            for (const cand of candidatesFor(op.type)) {
+              bestCand = pickBetter(bestCand, cand.id, cand.name);
+              if (bestCand?.reason === 'exact') break;
             }
             // Batch-internal scan: a same-batch earlier create of the same concept
-            // hasn't been committed yet when its type's candidate list was cached,
-            // so it may not be in the candidate scan above.
-            if (!dedupMatch) {
+            // hasn't been committed yet when its type's candidate list was cached.
+            if (bestCand?.reason !== 'exact') {
               for (const pending of batchInserted) {
                 if (pending.type !== op.type) continue;
-                const m = matchProbes(incomingProbe, makeProbeCached(pending.name));
-                if (m) {
-                  // Hydrate the just-inserted row so the merge branch below can treat
-                  // it uniformly with a DB-sourced row.
-                  const row = this.getNodeByIdStmt.get(pending.id, this.namespace) as NodeRow | undefined;
-                  if (row) { dedupMatch = { row, reason: m.reason }; }
-                  break;
-                }
+                bestCand = pickBetter(bestCand, pending.id, pending.name);
+                if (bestCand?.reason === 'exact') break;
               }
+            }
+
+            let dedupMatch: { row: NodeRow; reason: MatchReason } | null = null;
+            if (bestCand) {
+              const row = this.getNodeByIdStmt.get(bestCand.id, this.namespace) as NodeRow | undefined;
+              if (row) dedupMatch = { row, reason: bestCand.reason };
             }
 
             if (dedupMatch) {
@@ -947,16 +961,23 @@ export class StateTree {
     const role = attribution?.role ?? null;
     const taskId = attribution?.task_id ?? null;
 
-    const source = this.getNodeByIdStmt.get(sourceId, this.namespace) as NodeRow | undefined;
-    const target = this.getNodeByIdStmt.get(targetId, this.namespace) as NodeRow | undefined;
-    if (!source) throw new Error(`Source node not found: ${sourceId}`);
-    if (!target) throw new Error(`Target node not found: ${targetId}`);
-
     let mergedEdges = 0;
     let dedupEdges = 0;
     let historyRowId: number | bigint = 0;
 
+    // storage-18: read & validate source/target INSIDE BEGIN IMMEDIATE so concurrent
+    // mutations cannot race with the snapshot, and refuse mismatched types or archived nodes.
     const txn = this.db.transaction(() => {
+      const source = this.getNodeByIdStmt.get(sourceId, this.namespace) as NodeRow | undefined;
+      const target = this.getNodeByIdStmt.get(targetId, this.namespace) as NodeRow | undefined;
+      if (!source) throw new Error(`Source node not found: ${sourceId}`);
+      if (!target) throw new Error(`Target node not found: ${targetId}`);
+      if (source.archived) throw new Error(`Cannot merge archived source node: ${sourceId}`);
+      if (target.archived) throw new Error(`Cannot merge into archived target node: ${targetId}`);
+      if (source.type !== target.type) {
+        throw new Error(`Cannot merge nodes of different types (${source.type} -> ${target.type})`);
+      }
+
       // 1. Snapshot target before merge (M8: track rowid for exact attach later)
       const histResult = this.insertHistoryStmt.run({
         node_id: target.id,
@@ -1079,5 +1100,30 @@ export class StateTree {
       merged_edges: mergedEdges,
       dedup_edges: dedupEdges,
     };
+  }
+
+  /**
+   * Restore an archived node to active state (storage-01 recovery path).
+   * Resets `updated_at` and clears `last_decayed_at` so maintenance does not
+   * immediately re-archive it, and boosts confidence above threshold if needed.
+   */
+  unarchiveNode(nodeId: string, minConfidence: number = 0.5): Node {
+    const txn = this.db.transaction(() => {
+      const existing = this.getNodeByIdStmt.get(nodeId, this.namespace) as NodeRow | undefined;
+      if (!existing) throw new Error(`Node not found: ${nodeId}`);
+      const nextConf = Math.max(existing.confidence, minConfidence);
+      this.db.prepare(`
+        UPDATE nodes
+        SET archived = 0,
+            confidence = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%f','now'),
+            last_decayed_at = NULL,
+            version = version + 1
+        WHERE id = ? AND namespace = ?
+      `).run(nextConf, nodeId, this.namespace);
+    });
+    txn.immediate();
+    this.fireCallbacks([nodeId]);
+    return this.getNode(nodeId)!;
   }
 }

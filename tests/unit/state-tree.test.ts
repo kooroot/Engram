@@ -404,9 +404,9 @@ describe('StateTree - Edge Operations', () => {
     expect(node!.properties).toEqual({ a: 1, b: 2 });
   });
 
-  it('auto-merges via substring match and keeps canonical existing name', () => {
+  it('auto-merges via high-overlap multi-token subset and keeps canonical existing name', () => {
     const first = stateTree.mutate([
-      { op: 'create', type: 'project', name: 'engram', summary: 'original' },
+      { op: 'create', type: 'project', name: 'engram twin', summary: 'original' },
     ]);
     const firstId = first.results[0].node_id;
 
@@ -421,7 +421,7 @@ describe('StateTree - Edge Operations', () => {
 
     const node = stateTree.getNode(firstId);
     // Canonical existing name is preserved
-    expect(node!.name).toBe('engram');
+    expect(node!.name).toBe('engram twin');
     expect(node!.properties).toEqual({ mode: 'twin' });
   });
 

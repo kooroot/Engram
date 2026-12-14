@@ -90,8 +90,8 @@ describe('dedup-scan findDedupClusters', () => {
     expect(clusters[0]!.sources[0]!.id).toBe(newer);
   });
 
-  it('clusters via token-subset (not raw substring)', () => {
-    const a = rawInsertNode(db, 'default', { type: 'project', name: 'engram', confidence: 1.0 });
+  it('clusters via multi-token subset (not raw substring or 1-token broad word)', () => {
+    const a = rawInsertNode(db, 'default', { type: 'project', name: 'engram twin', confidence: 1.0 });
     const b = rawInsertNode(db, 'default', {
       type: 'project', name: 'Engram Twin Mode', confidence: 0.5,
     });
@@ -123,16 +123,18 @@ describe('dedup-scan findDedupClusters', () => {
     expect(db.prepare('SELECT id FROM nodes WHERE id = ?').get(kept)).toBeDefined();
   });
 
-  it('forms a connected component across transitive matches', () => {
-    // Union-find chain: a↔b via {engram,core} ⊂ {engram,core,system};
-    // b↔c via {engram,core} ⊂ {engram,core,feature}. a and c don't match directly
-    // (Jaccard 0.5 < 0.7), but transitively they're the same concept.
-    rawInsertNode(db, 'default', { type: 'project', name: 'engram core system', confidence: 1.0 });
-    rawInsertNode(db, 'default', { type: 'project', name: 'engram core', confidence: 0.8 });
-    rawInsertNode(db, 'default', { type: 'project', name: 'engram core feature', confidence: 0.5 });
+  it('does NOT transitively merge unrelated endpoints through a shorter bridge (storage-04)', () => {
+    // a↔b via {engram,core} ⊂ {engram,core,system};
+    // b↔c via {engram,core} ⊂ {engram,core,feature};
+    // a and c do NOT directly match (Jaccard 0.5 < 0.7), so c must NOT be pulled into a's cluster.
+    const a = rawInsertNode(db, 'default', { type: 'project', name: 'engram core system', confidence: 1.0 });
+    const b = rawInsertNode(db, 'default', { type: 'project', name: 'engram core', confidence: 0.8 });
+    const c = rawInsertNode(db, 'default', { type: 'project', name: 'engram core feature', confidence: 0.5 });
     const clusters = findDedupClusters(db, 'default');
     expect(clusters).toHaveLength(1);
-    expect(clusters[0]!.sources).toHaveLength(2);
+    expect(clusters[0]!.target_id).toBe(a);
+    expect(clusters[0]!.sources.map(s => s.id)).toEqual([b]);
+    expect(clusters[0]!.sources.map(s => s.id)).not.toContain(c);
   });
 
   it('is namespace-scoped', () => {
@@ -283,12 +285,12 @@ describe('dedup-scan findDedupClusters with Tier 2', () => {
     expect(clusters).toEqual([]);
   });
 
-  it('combines Tier 1 and Tier 2 matches into one cluster (connected components)', () => {
-    // a↔b: Tier 1 (substring)
+  it('combines Tier 1 exact and Tier 2 semantic matches into one cluster', () => {
+    // a↔b: Tier 1 (exact normalized)
     // b↔c: Tier 2 (semantic, unrelated names)
     // Expected: all three in one cluster
-    const a = rawInsertNode(db, 'default', { type: 'concept', name: 'auth' });
-    const b = rawInsertNode(db, 'default', { type: 'concept', name: 'auth flow' });
+    const a = rawInsertNode(db, 'default', { type: 'concept', name: 'auth flow' });
+    const b = rawInsertNode(db, 'default', { type: 'concept', name: 'Auth Flow' });
     const c = rawInsertNode(db, 'default', { type: 'concept', name: 'sign-in path' });
     const embeddings: Record<string, Float32Array> = {
       [a]: new Float32Array([1.0, 0.0]),

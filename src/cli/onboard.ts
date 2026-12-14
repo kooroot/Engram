@@ -828,17 +828,28 @@ try {
 `;
 
 const STOP_AUTOSAVE_HOOK = `#!/usr/bin/env node
-// Engram Stop hook — runs after the session ends. Reads the transcript and
-// extracts substance to save persistently via the host AI's light model.
+// Engram SessionEnd/Stop hook — runs when a session ends. Reads the transcript
+// and extracts substance to save persistently via the host AI's light model.
 //
-// Concurrency note: this fires once per session end. If the user closes
-// multiple sessions quickly, several engram autosave processes may run
-// against the same SQLite DB. The cross-process create race is documented
-// in autosave.ts as a known limitation deferred to Phase 4+.
+// Guards (periphery-06):
+//   1. Re-entrancy: skips immediately if ENGRAM_AUTOSAVE_RUNNING=1 (prevents
+//      recursive hook firing when autosave itself spawns claude/codex/gemini CLI).
+//   2. Per-transcript dedup/debounce: skips if the exact same transcript file
+//      (same size + mtimeMs) was already autosaved or is currently running.
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const ENGRAM_BIN = '__ENGRAM_BIN__';
 const ENGRAM_HOST_AI = '__HOST_AI__';
+
+// Guard 1: prevent recursive firing when autosave invokes the host CLI
+if (process.env['ENGRAM_AUTOSAVE_RUNNING'] === '1') {
+  __STOP_NOOP__
+  process.exit(0);
+}
 
 let payload = '';
 for await (const chunk of process.stdin) payload += chunk;
@@ -855,7 +866,29 @@ if (!transcriptPath) {
   process.exit(0);
 }
 
-// Spawn detached so the Stop hook returns immediately and the user isn't
+// Guard 2: deduplicate repeated triggers on an unchanged transcript file
+try {
+  const st = fs.statSync(transcriptPath);
+  const stampDir = path.join(os.tmpdir(), 'engram-autosave-stamps');
+  fs.mkdirSync(stampDir, { recursive: true });
+  const key = createHash('sha256').update(path.resolve(transcriptPath)).digest('hex').slice(0, 24);
+  const stampFile = path.join(stampDir, key + '.json');
+  const sig = st.size + ':' + Math.floor(st.mtimeMs);
+  if (fs.existsSync(stampFile)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(stampFile, 'utf8'));
+      if (prev && prev.sig === sig && Date.now() - (prev.ts || 0) < 3_600_000) {
+        __STOP_NOOP__
+        process.exit(0);
+      }
+    } catch { /* ignore corrupt stamp */ }
+  }
+  fs.writeFileSync(stampFile, JSON.stringify({ sig, ts: Date.now() }));
+} catch {
+  // Missing/unstatable transcript path — let \`engram autosave\` handle cleanly
+}
+
+// Spawn detached so the hook returns immediately and the user isn't
 // blocked waiting on the LLM extraction call. Stderr inherits so any
 // auth/parse failure is visible in the user's terminal.
 // --max-bytes 200000 (~50k tokens) caps long-session cost at ~$0.05/run.
@@ -863,11 +896,11 @@ const child = spawn(ENGRAM_BIN,
   ['autosave', transcriptPath, '--min-bytes', '500', '--max-bytes', '200000'],
   {
     detached: true, stdio: ['ignore', 'ignore', 'inherit'],
-    env: { ...process.env, ENGRAM_HOST_AI },
+    env: { ...process.env, ENGRAM_HOST_AI, ENGRAM_AUTOSAVE_RUNNING: '1' },
   },
 );
 // Without this, a missing/renamed engram binary throws an unhandled
-// 'error' event that crashes the Stop hook process.
+// 'error' event that crashes the hook process.
 child.on('error', () => { /* engram missing or unspawnable — skip silently */ });
 child.unref();
 __STOP_NOOP__
@@ -967,9 +1000,9 @@ async function installClaudeHooks(dataDir: string, engramBin: string): Promise<v
 
   const hooks = (settings['hooks'] ?? {}) as Record<string, unknown[]>;
 
-  // Remove any existing engram hook entry from an event array, then add ours.
-  function mergeHookEntry(event: string, newEntry: Record<string, unknown>): void {
-    if (!Array.isArray(hooks[event])) hooks[event] = [];
+  // Remove any existing engram hook entry from an event array, then optionally add ours.
+  function stripEngramHooks(event: string): void {
+    if (!Array.isArray(hooks[event])) return;
     hooks[event] = (hooks[event] as Array<Record<string, unknown>>).filter(h => {
       const cmds = (h['hooks'] as Array<Record<string, unknown>>) ?? [];
       return !cmds.some(c => typeof c['command'] === 'string'
@@ -978,13 +1011,18 @@ async function installClaudeHooks(dataDir: string, engramBin: string): Promise<v
         && !(c['command'] as string).includes('.engram/hooks/codex/')
         && !(c['command'] as string).includes('.engram/hooks/gemini/'));
     });
+  }
+
+  function mergeHookEntry(event: string, newEntry: Record<string, unknown>): void {
+    if (!Array.isArray(hooks[event])) hooks[event] = [];
+    stripEngramHooks(event);
     (hooks[event] as unknown[]).push(newEntry);
   }
 
   mergeHookEntry('SessionStart', {
     hooks: [{
       type: 'command',
-      command: `node ${sessionStartPath}`,
+      command: `node ${JSON.stringify(sessionStartPath)}`,
       timeout: 10,
       statusMessage: 'Loading engram memory…',
     }],
@@ -993,16 +1031,22 @@ async function installClaudeHooks(dataDir: string, engramBin: string): Promise<v
   mergeHookEntry('UserPromptSubmit', {
     hooks: [{
       type: 'command',
-      command: `node ${promptInjectPath}`,
+      command: `node ${JSON.stringify(promptInjectPath)}`,
       timeout: 5,
       async: true,
     }],
   });
 
-  mergeHookEntry('Stop', {
+  // periphery-06: use Claude Code's `SessionEnd` (fires once when session exits),
+  // NOT `Stop` (which fires on every assistant turn!). Clean up any legacy `Stop` entry.
+  stripEngramHooks('Stop');
+  if (Array.isArray(hooks['Stop']) && hooks['Stop'].length === 0) {
+    delete hooks['Stop'];
+  }
+  mergeHookEntry('SessionEnd', {
     hooks: [{
       type: 'command',
-      command: `node ${stopAutosavePath}`,
+      command: `node ${JSON.stringify(stopAutosavePath)}`,
       timeout: 30,
     }],
   });
@@ -1010,10 +1054,10 @@ async function installClaudeHooks(dataDir: string, engramBin: string): Promise<v
   settings['hooks'] = hooks;
   fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
 
-  p.log.success('Claude Code hooks installed  (SessionStart + UserPromptSubmit + Stop)');
-  p.log.info('SessionStart   → injects "where we left off" project context');
+  p.log.success('Claude Code hooks installed  (SessionStart + UserPromptSubmit + SessionEnd)');
+  p.log.info('SessionStart     → injects "where we left off" project context');
   p.log.info('UserPromptSubmit → fetches relevant memories for each prompt');
-  p.log.info('Stop           → autosaves substance from completed sessions');
+  p.log.info('SessionEnd       → autosaves substance once when the session ends');
 }
 
 async function installCodexHooks(dataDir: string, engramBin: string): Promise<void> {

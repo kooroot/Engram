@@ -21,6 +21,8 @@ interface NamespaceCounts {
   events: number;
   node_history: number;
   usage_log: number;
+  task_handoffs: number;
+  idempotency_keys: number;
   embeddings: number;
 }
 
@@ -30,6 +32,8 @@ const TARGETS_MAIN: ReadonlyArray<keyof NamespaceCounts> = [
   'events',
   'node_history',
   'usage_log',
+  'task_handoffs',
+  'idempotency_keys',
 ];
 
 const TARGETS_VEC: ReadonlyArray<keyof NamespaceCounts> = ['embeddings'];
@@ -106,12 +110,14 @@ function previewCounts(core: EngramCore, namespaces: string[]): Record<string, N
   const out: Record<string, NamespaceCounts> = {};
   for (const ns of namespaces) {
     out[ns] = {
-      nodes:        countRows(core.mainDb.db, 'nodes', ns),
-      edges:        countRows(core.mainDb.db, 'edges', ns),
-      events:       countRows(core.mainDb.db, 'events', ns),
-      node_history: countRows(core.mainDb.db, 'node_history', ns),
-      usage_log:    countRows(core.mainDb.db, 'usage_log', ns),
-      embeddings:   countRows(core.vecDb.db, 'embeddings', ns),
+      nodes:            countRows(core.mainDb.db, 'nodes', ns),
+      edges:            countRows(core.mainDb.db, 'edges', ns),
+      events:           countRows(core.mainDb.db, 'events', ns),
+      node_history:     countRows(core.mainDb.db, 'node_history', ns),
+      usage_log:        countRows(core.mainDb.db, 'usage_log', ns),
+      task_handoffs:    countRows(core.mainDb.db, 'task_handoffs', ns),
+      idempotency_keys: countRows(core.mainDb.db, 'idempotency_keys', ns),
+      embeddings:       countRows(core.vecDb.db, 'embeddings', ns),
     };
   }
   return out;
@@ -128,7 +134,8 @@ function countRows(db: { prepare: (sql: string) => { get: (arg: string) => unkno
 
 function deleteNamespace(core: EngramCore, ns: string): NamespaceCounts {
   const counts: NamespaceCounts = {
-    nodes: 0, edges: 0, events: 0, node_history: 0, usage_log: 0, embeddings: 0,
+    nodes: 0, edges: 0, events: 0, node_history: 0, usage_log: 0,
+    task_handoffs: 0, idempotency_keys: 0, embeddings: 0,
   };
 
   // Main DB — single transaction so we don't end up with partial state.
@@ -136,23 +143,37 @@ function deleteNamespace(core: EngramCore, ns: string): NamespaceCounts {
   // pre-count BEFORE the delete chain or cascade will zero out the report.
   const mainTx = core.mainDb.db.transaction((namespace: string) => {
     for (const t of TARGETS_MAIN) {
-      const before = core.mainDb.db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE namespace = ?`).get(namespace) as { n: number };
-      counts[t] = before?.n ?? 0;
-      core.mainDb.db.prepare(`DELETE FROM ${t} WHERE namespace = ?`).run(namespace);
+      try {
+        const before = core.mainDb.db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE namespace = ?`).get(namespace) as { n: number };
+        counts[t] = before?.n ?? 0;
+        core.mainDb.db.prepare(`DELETE FROM ${t} WHERE namespace = ?`).run(namespace);
+      } catch {
+        // Table may not exist on older schemas; skip cleanly
+      }
     }
   });
-  mainTx(ns);
+  mainTx.immediate(ns);
 
-  // Vec DB — separate connection, separate transaction.
+  // Vec DB — delete matching vec_embeddings rows BEFORE deleting embeddings metadata
+  // (periphery-09: previously left orphaned vectors in vec_embeddings).
   try {
     const vecTx = core.vecDb.db.transaction((namespace: string) => {
+      const embRows = core.vecDb.db
+        .prepare('SELECT id FROM embeddings WHERE namespace = ?')
+        .all(namespace) as Array<{ id: string }>;
+      counts.embeddings = embRows.length;
+
+      if (embRows.length > 0 && core.vectorStore.isVecEnabled) {
+        const delVec = core.vecDb.db.prepare('DELETE FROM vec_embeddings WHERE id = ?');
+        for (const r of embRows) {
+          try { delVec.run(r.id); } catch { /* ignore if vec table absent */ }
+        }
+      }
       for (const t of TARGETS_VEC) {
-        const before = core.vecDb.db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE namespace = ?`).get(namespace) as { n: number };
-        counts[t] = before?.n ?? 0;
         core.vecDb.db.prepare(`DELETE FROM ${t} WHERE namespace = ?`).run(namespace);
       }
     });
-    vecTx(ns);
+    vecTx.immediate(ns);
   } catch {
     // vec store optional — swallow if missing
   }
@@ -175,7 +196,7 @@ function printPreview(namespaces: string[], counts: Record<string, NamespaceCoun
     console.log(`  ${chalk.cyan(ns)}  ${chalk.bold(total + ' rows')}`);
     console.log(chalk.dim(
       `    nodes=${c.nodes}  edges=${c.edges}  events=${c.events}  ` +
-      `history=${c.node_history}  usage=${c.usage_log}  embeddings=${c.embeddings}`,
+      `history=${c.node_history}  handoffs=${c.task_handoffs}  usage=${c.usage_log}  embeddings=${c.embeddings}`,
     ));
   }
   console.log('');
@@ -198,5 +219,5 @@ function printResults(results: Record<string, NamespaceCounts>): void {
 }
 
 function sumCounts(c: NamespaceCounts): number {
-  return c.nodes + c.edges + c.events + c.node_history + c.usage_log + c.embeddings;
+  return c.nodes + c.edges + c.events + c.node_history + c.usage_log + c.task_handoffs + c.idempotency_keys + c.embeddings;
 }

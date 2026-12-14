@@ -113,27 +113,42 @@ function validateNamespace(ns: string): boolean {
 }
 
 /**
- * Resolve rate-limiter key. Priority:
- * 1. Bearer token fingerprint (SHA-256 truncated) — H-B4 fix, no prefix collisions
+ * Resolve rate-limiter key (authz-08). Priority:
+ * 1. Verified Bearer token fingerprint (ONLY when auth middleware actually validated the token —
+ *    never trust arbitrary unvalidated Bearer headers on PUBLIC_PATHS like /token or /register)
  * 2. X-Forwarded-For first hop (only when ENGRAM_TRUST_PROXY=1)
- * 3. Socket remote address via Hono conninfo
- * 4. 'anon' fallback
+ * 3. Peer remote IP via Bun native `c.env.requestIP(c.req.raw)` (under Bun.serve)
+ * 4. Peer remote IP via Hono `@hono/node-server/conninfo` (under Node)
+ * 5. 'anon' fallback
  */
 async function resolveClientKey(
   c: any,
   trustProxy: boolean,
   getConnInfo: ((c: any) => { remote?: { address?: string; port?: number } }) | null,
 ): Promise<string> {
-  const authHeader = c.req.header('authorization') ?? '';
-  if (authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7);
-    const hash = createHash('sha256').update(token).digest('hex').slice(0, 16);
-    return `token:${hash}`;
+  if (c.get('authVerified') === true) {
+    const authHeader = c.req.header('authorization') ?? '';
+    if (authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim();
+      const hash = createHash('sha256').update(token).digest('hex').slice(0, 16);
+      return `token:${hash}`;
+    }
   }
 
   if (trustProxy) {
     const fwd = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
     if (fwd) return `ip:${fwd}`;
+  }
+
+  // Bun.serve passes the Server instance as `c.env`; use requestIP() natively
+  const bunServer = c.env as { requestIP?: (req: Request) => { address?: string } | null } | undefined;
+  if (bunServer && typeof bunServer.requestIP === 'function') {
+    try {
+      const addr = bunServer.requestIP(c.req.raw)?.address;
+      if (addr) return `ip:${addr}`;
+    } catch {
+      // Fall through
+    }
   }
 
   if (getConnInfo) {
@@ -233,12 +248,14 @@ const PUBLIC_PATHS = new Set([
   '/.well-known/oauth-authorization-server',
   '/authorize',
   '/token',
+  '/revoke',
   '/register',
 ]);
 
 type AppEnv = {
   Variables: {
     caller: CallerContext;
+    authVerified: boolean;
   };
 };
 
@@ -447,11 +464,13 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     };
 
     if (PUBLIC_PATHS.has(c.req.path)) {
+      c.set('authVerified', false);
       c.set('caller', resolver.anonymousCaller(headerHints));
       return next();
     }
 
     if (!resolver.isAuthRequired) {
+      c.set('authVerified', false);
       c.set('caller', resolver.anonymousCaller(headerHints));
       return next();
     }
@@ -473,6 +492,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       return c.json({ error: 'Invalid token' }, 403);
     }
 
+    c.set('authVerified', true);
     c.set('caller', caller);
     return next();
   });

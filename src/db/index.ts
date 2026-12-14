@@ -21,6 +21,7 @@ export const MAIN_MIGRATIONS = [
   '013_agent_attribution.sql',
   '014_task_handoffs.sql',
   '015_oauth_tokens.sql',
+  '016_oauth_hardening.sql',
 ] as const;
 
 export const VEC_MIGRATIONS = [

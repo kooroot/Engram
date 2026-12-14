@@ -3,6 +3,7 @@ import path from 'node:path';
 import * as p from '@clack/prompts';
 import chalk from 'chalk';
 import type { EngramCore } from '../service.js';
+import { openDatabase } from '../db/driver.js';
 import { listBackups, createBackup, type BackupEntry } from './backup.js';
 
 export interface RestoreOptions {
@@ -10,6 +11,35 @@ export interface RestoreOptions {
   latest?: boolean;
   yes?: boolean;
   noSafetyBackup?: boolean;
+  /** Override live-connection guard (DANGEROUS: other processes may lose writes). */
+  force?: boolean;
+}
+
+/**
+ * Detect whether another live process (e.g. an idle Claude Code / Codex MCP
+ * server or `engram serve`) still has the SQLite WAL database open.
+ * Attempting `PRAGMA journal_mode = DELETE` requires exclusive access to the
+ * WAL -shm file and fails with SQLITE_BUSY whenever any other connection exists.
+ */
+export function hasOtherOpenConnections(dbPath: string): boolean {
+  if (!fs.existsSync(dbPath)) return false;
+  let probe: ReturnType<typeof openDatabase> | null = null;
+  try {
+    probe = openDatabase(dbPath);
+    probe.exec('PRAGMA busy_timeout = 100');
+    const rows = probe.pragma('journal_mode = DELETE');
+    const mode = Array.isArray(rows)
+      ? String((rows[0] as { journal_mode?: unknown } | undefined)?.journal_mode ?? '').toLowerCase()
+      : '';
+    if (mode !== 'delete') return true;
+    // Restore WAL mode cleanly before closing the probe
+    probe.exec('PRAGMA journal_mode = WAL');
+    return false;
+  } catch {
+    return true;
+  } finally {
+    try { probe?.close(); } catch { /* ignore */ }
+  }
 }
 
 export async function runRestore(core: EngramCore, opts: RestoreOptions): Promise<void> {
@@ -110,8 +140,20 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
     throw err;
   }
 
-  // Close DB connections so we can overwrite the files cleanly.
+  // Close DB connections so we can verify exclusive ownership and overwrite cleanly.
   core.close();
+
+  // periphery-08: refuse to overwrite the live DB while another Engram/MCP
+  // process still holds it open (otherwise that process keeps writing to an
+  // unlinked WAL and its writes silently vanish or diverge).
+  if (!opts.force && (hasOtherOpenConnections(main) || hasOtherOpenConnections(vec))) {
+    try { if (fs.existsSync(tmpMain)) fs.unlinkSync(tmpMain); } catch { /* ignore */ }
+    try { if (fs.existsSync(tmpVec)) fs.unlinkSync(tmpVec); } catch { /* ignore */ }
+    throw new Error(
+      `Restore aborted: another process currently has the Engram database open (${main}). `
+      + `Close running MCP servers / \`engram serve\` first, or pass --force to override.`,
+    );
+  }
 
   // Remove WAL/SHM files so the restored DB isn't blended with stale journal.
   for (const ext of ['-wal', '-shm']) {

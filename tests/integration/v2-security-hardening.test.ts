@@ -293,7 +293,13 @@ describe('v2.0.1 Security & Ops Hardening', () => {
       expect(rotated.access_token).not.toBe(accessToken1);
       expect(rotated.refresh_token).not.toBe(refreshToken1);
 
-      // 3. Replaying old refresh_token fails (single-use rotation!)
+      // 3. New rotated access_token works BEFORE any replay!
+      const status2 = await fetch(`${srv2.baseUrl}/api/status`, {
+        headers: { authorization: `Bearer ${rotated.access_token}` },
+      });
+      expect(status2.status).toBe(200);
+
+      // 4. Replaying old refresh_token fails AND triggers OAuth 2.1 family revocation (authz-06)!
       const replayRes = await fetch(`${srv2.baseUrl}/token`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -305,11 +311,21 @@ describe('v2.0.1 Security & Ops Hardening', () => {
       });
       expect(replayRes.status).toBe(400);
 
-      // 4. New rotated access_token works!
-      const status2 = await fetch(`${srv2.baseUrl}/api/status`, {
+      // 5. After reuse detection, the rotated access & refresh tokens in the same family are revoked!
+      const statusAfterReuse = await fetch(`${srv2.baseUrl}/api/status`, {
         headers: { authorization: `Bearer ${rotated.access_token}` },
       });
-      expect(status2.status).toBe(200);
+      expect(statusAfterReuse.status).toBe(403);
+      const refreshAfterReuse = await fetch(`${srv2.baseUrl}/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: 'dots-persist',
+          refresh_token: rotated.refresh_token,
+        }),
+      });
+      expect(refreshAfterReuse.status).toBe(400);
     } finally {
       await srv2.stop();
       await core2.closeAsync();

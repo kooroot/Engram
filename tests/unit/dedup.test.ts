@@ -30,9 +30,17 @@ describe('dedup — tokenize', () => {
     ]);
   });
 
-  it('drops single-char noise', () => {
-    // "a" should be dropped (length < 2)
-    expect([...tokenize('a bb ccc')].sort()).toEqual(['bb', 'ccc']);
+  it('preserves single-char discriminators so Phase 1 / Phase 2 and Option A / B do not collide', () => {
+    expect([...tokenize('Phase 1 plan')].sort()).toEqual(['1', 'phase', 'plan']);
+    expect([...tokenize('Option A')].sort()).toEqual(['a', 'option']);
+    expect(isDedupCandidate(
+      { name: 'Phase 1 plan', type: 'plan' },
+      { name: 'Phase 2 plan', type: 'plan' },
+    )).toBeNull();
+    expect(isDedupCandidate(
+      { name: 'Option A', type: 'decision' },
+      { name: 'Option B', type: 'decision' },
+    )).toBeNull();
   });
 });
 
@@ -81,14 +89,20 @@ describe('dedup — isDedupCandidate', () => {
     expect(m?.reason).toBe('exact');
   });
 
-  it('returns substring match when shorter fits in longer', () => {
+  it('returns substring match when multi-token shorter fits in longer (and rejects 1-token generic subsets)', () => {
     const m = isDedupCandidate(
       { name: 'Engram Twin Mode', type: 'project' },
-      { name: 'engram', type: 'project' },
+      { name: 'engram twin', type: 'project' },
     );
     expect(m?.reason).toBe('substring');
-    expect(m?.score).toBeGreaterThan(0);
+    expect(m?.score).toBeGreaterThanOrEqual(0.5);
     expect(m?.score).toBeLessThanOrEqual(1);
+
+    // Single-token generic concept must NOT swallow a specific runbook
+    expect(isDedupCandidate(
+      { name: 'Redis', type: 'concept' },
+      { name: 'Redis Cluster failover runbook', type: 'concept' },
+    )).toBeNull();
   });
 
   it('returns substring match (symmetric in direction)', () => {

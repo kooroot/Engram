@@ -92,11 +92,12 @@ export function registerCLICommands(program: Command): void {
     .option('--latest', 'Restore the most recent backup (no picker)', false)
     .option('-y, --yes', 'Skip confirmation prompt', false)
     .option('--no-safety-backup', "Don't create a safety backup of current state before restoring (DANGEROUS)")
-    .action((id: string | undefined, opts: { latest?: boolean; yes?: boolean; safetyBackup?: boolean }) => withCore(async (core) => {
+    .option('--force', 'Override live-process open-connection guard (DANGEROUS)', false)
+    .action((id: string | undefined, opts: { latest?: boolean; yes?: boolean; safetyBackup?: boolean; force?: boolean }) => withCore(async (core) => {
       const { runRestore } = await import('./restore.js');
       // commander turns --no-safety-backup into safetyBackup=false (default true)
       const noSafety = opts.safetyBackup === false;
-      await runRestore(core, { id, latest: opts.latest, yes: opts.yes, noSafetyBackup: noSafety });
+      await runRestore(core, { id, latest: opts.latest, yes: opts.yes, noSafetyBackup: noSafety, force: Boolean(opts.force) });
     }, ns())());
 
   // ─── reset ───────────────────────────────────────

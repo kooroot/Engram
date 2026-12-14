@@ -348,6 +348,17 @@ export function createEngramCore(
     targetVectorStore: VectorStore,
     targetNs: string,
   ): void {
+    // storage-05: ALWAYS remove stale vectors synchronously when nodes are deleted,
+    // archived, or merged — even when embeddingProvider is disabled or auto-embed is off.
+    targetStateTree.onMutate((nodeIds) => {
+      for (const nodeId of nodeIds) {
+        const node = targetStateTree.getNode(nodeId);
+        if (!node || node.archived) {
+          targetVectorStore.removeBySource('node', nodeId);
+        }
+      }
+    });
+
     if (!embeddingProvider || !targetVectorStore.isVecEnabled || options.disableAutoEmbed) {
       return;
     }
@@ -662,10 +673,17 @@ export function sanitizeFtsQuery(input: string): string {
   let m: RegExpExecArray | null;
   while ((m = regex.exec(trimmed)) !== null) {
     if (m[1]) {
-      out.push(`"${m[1]}"`);
+      // Preserve explicit quoted phrase, stripping any stray inner double quotes
+      const phrase = m[1].replace(/"/g, ' ').trim();
+      if (phrase) out.push(`"${phrase}"`);
     } else if (m[2]) {
-      const cleaned = m[2].replace(/["()\-*:^]/g, '');
-      if (cleaned) out.push(`${cleaned}*`);
+      // storage-08: split on FTS5 unicode61 token boundaries (hyphens, dots, colons, etc.)
+      // instead of deleting them ("sqlite-vec" -> "sqlite"* OR "vec"*, NOT "sqlitevec"*),
+      // and quote every token so FTS5 operators (AND, OR, NOT, NEAR) never trigger syntax errors.
+      const subtokens = m[2].split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
+      for (const tok of subtokens) {
+        out.push(`"${tok}"*`);
+      }
     }
   }
   return out.join(' OR ');
@@ -1106,8 +1124,9 @@ export function runMaintenanceCycle(
   }
 
   if (dryRun) {
+    const preview = runMaintenance(core.db, ns, core.config.maintenance, true);
     const result: MaintenanceCycleReport = {
-      decayed: 0, archived: 0, orphansDetected: 0,
+      ...preview,
       ...statsBefore,
     };
     if (opts.dedup) result.dedup = runDedupPass(core.db, ns, mergeFn, true, tier2);
@@ -1116,7 +1135,16 @@ export function runMaintenanceCycle(
     return result;
   }
 
-  const report = runMaintenance(core.db, ns, core.config.maintenance);
+  const report = runMaintenance(core.db, ns, core.config.maintenance, false);
+  // storage-05: purge vectors for any nodes archived during maintenance
+  if (report.archived > 0) {
+    const archivedRows = core.db.prepare(
+      'SELECT id FROM nodes WHERE namespace = ? AND archived = 1',
+    ).all(ns) as Array<{ id: string }>;
+    for (const r of archivedRows) {
+      core.vectorStore.removeBySource('node', r.id);
+    }
+  }
   let dedup: DedupPassReport | undefined;
   if (opts.dedup) dedup = runDedupPass(core.db, ns, mergeFn, false, tier2);
   let historyCompacted: number | undefined;

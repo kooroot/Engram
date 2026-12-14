@@ -3,6 +3,8 @@ import path from 'node:path';
 import os from 'node:os';
 import chalk from 'chalk';
 import type { EngramCore } from '../service.js';
+import type { DbAdapter } from '../db/driver.js';
+import { ENGRAM_VERSION } from '../version.js';
 
 export interface BackupMeta {
   ts: string;
@@ -15,6 +17,7 @@ export interface BackupMeta {
     history: number;
     usage: number;
     embeddings: number;
+    handoffs?: number;
   };
   source: string;
   engramVersion?: string;
@@ -74,6 +77,24 @@ export interface CreateBackupOptions {
   skipPrune?: boolean;
 }
 
+function snapshotSqlite(db: DbAdapter, srcPath: string, destPath: string): void {
+  // periphery-08: use SQLite's native transactional `VACUUM INTO` to create a
+  // self-contained, consistent snapshot without touching/vacuuming the live DB.
+  // Fall back to checkpoint + file copy only if a virtual table rejects VACUUM INTO.
+  if (fs.existsSync(destPath)) {
+    try { fs.unlinkSync(destPath); } catch { /* ignore */ }
+  }
+  const escaped = destPath.replace(/'/g, "''");
+  try {
+    db.exec(`VACUUM INTO '${escaped}'`);
+    return;
+  } catch {
+    try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch { /* ignore */ }
+    try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+    if (fs.existsSync(srcPath)) fs.copyFileSync(srcPath, destPath);
+  }
+}
+
 export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): BackupEntry {
   const root = backupRootDir(core);
   fs.mkdirSync(root, { recursive: true });
@@ -86,12 +107,12 @@ export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): 
   const main = path.join(core.config.dataDir, core.config.dbFilename);
   const vec  = path.join(core.config.dataDir, core.config.vecDbFilename);
 
-  // Force a checkpoint so the DB file reflects all WAL changes before copy.
-  try { core.mainDb.db.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
-  try { core.vecDb.db.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
-
-  if (fs.existsSync(main)) fs.copyFileSync(main, path.join(targetDir, core.config.dbFilename));
-  if (fs.existsSync(vec))  fs.copyFileSync(vec,  path.join(targetDir, core.config.vecDbFilename));
+  if (fs.existsSync(main)) {
+    snapshotSqlite(core.mainDb.db, main, path.join(targetDir, core.config.dbFilename));
+  }
+  if (fs.existsSync(vec)) {
+    snapshotSqlite(core.vecDb.db, vec, path.join(targetDir, core.config.vecDbFilename));
+  }
 
   const meta: BackupMeta = {
     ts: new Date().toISOString(),
@@ -104,8 +125,10 @@ export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): 
       history:    countMain(core, 'node_history'),
       usage:      countMain(core, 'usage_log'),
       embeddings: countVec(core, 'embeddings'),
+      handoffs:   countMain(core, 'task_handoffs'),
     },
     source: os.hostname(),
+    engramVersion: ENGRAM_VERSION,
   };
   fs.writeFileSync(path.join(targetDir, 'meta.json'), JSON.stringify(meta, null, 2));
 

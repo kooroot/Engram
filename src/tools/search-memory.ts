@@ -13,7 +13,7 @@ const searchMemoryInputSchema = {
   query: z.string().max(1000).describe('Natural language search query'),
   source_type: z.enum(['node', 'event', 'edge_context', 'all']).default('all'),
   limit: z.number().min(1).max(20).default(5),
-  min_similarity: z.number().min(0).max(1).default(0.7),
+  min_similarity: z.number().min(0).max(1).default(0.35),
   include_text: z.boolean().default(true)
     .describe('Include embedded text in each result; set false to save tokens'),
   max_text_chars: z.number().min(50).max(2000).default(240)

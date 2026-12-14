@@ -86,23 +86,25 @@ export class VectorStore {
     this.hasVecStmt = this.db.prepare(
       'SELECT 1 FROM vec_embeddings WHERE id = ? LIMIT 1'
     );
-    // Namespace filter joins via embeddings metadata
+    // Exact namespace-scoped distance queries using vec_distance_L2 over the
+    // namespace-indexed `embeddings` table first (storage-06: prevents vec0's
+    // global `k` cap from starving smaller namespaces).
     this.searchAllStmt = this.db.prepare(`
-      SELECT v.id, v.distance
-      FROM vec_embeddings v
-      INNER JOIN embeddings e ON e.id = v.id
-      WHERE v.embedding MATCH ? AND k = ?
-        AND e.namespace = ?
-      ORDER BY v.distance ASC
+      SELECT e.id, vec_distance_L2(v.embedding, ?) AS distance
+      FROM embeddings e
+      INNER JOIN vec_embeddings v ON v.id = e.id
+      WHERE e.namespace = ?
+      ORDER BY distance ASC
+      LIMIT ?
     `);
     this.searchByTypeStmt = this.db.prepare(`
-      SELECT v.id, v.distance
-      FROM vec_embeddings v
-      INNER JOIN embeddings e ON e.id = v.id
-      WHERE v.embedding MATCH ? AND k = ?
+      SELECT e.id, vec_distance_L2(v.embedding, ?) AS distance
+      FROM embeddings e
+      INNER JOIN vec_embeddings v ON v.id = e.id
+      WHERE e.namespace = ?
         AND e.source_type = ?
-        AND e.namespace = ?
-      ORDER BY v.distance ASC
+      ORDER BY distance ASC
+      LIMIT ?
     `);
     this.vecEnabled = true;
     return true;
@@ -236,8 +238,8 @@ export class VectorStore {
     if (nsList && (nsList.length > 1 || nsList[0] !== this.namespace)) {
       const isWildcard = nsList.includes('*');
       const hasType = Boolean(params.sourceType && params.sourceType !== 'all');
-      const whereParts = ['v.embedding MATCH ?', 'k = ?'];
-      const args: unknown[] = [buffer, limit];
+      const whereParts: string[] = [];
+      const args: unknown[] = [buffer];
 
       if (hasType) {
         whereParts.push('e.source_type = ?');
@@ -248,13 +250,17 @@ export class VectorStore {
         whereParts.push(`e.namespace IN (${placeholders})`);
         args.push(...nsList);
       }
+      args.push(limit);
 
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
       const rows = this.db.prepare(`
-        SELECT v.id, v.distance, e.source_type, e.source_id, e.text, e.namespace
-        FROM vec_embeddings v
-        INNER JOIN embeddings e ON e.id = v.id
-        WHERE ${whereParts.join(' AND ')}
-        ORDER BY v.distance ASC
+        SELECT e.id, vec_distance_L2(v.embedding, ?) AS distance,
+               e.source_type, e.source_id, e.text, e.namespace
+        FROM embeddings e
+        INNER JOIN vec_embeddings v ON v.id = e.id
+        ${whereSql}
+        ORDER BY distance ASC
+        LIMIT ?
       `).all(...args) as Array<{
         id: string;
         distance: number;
@@ -277,9 +283,9 @@ export class VectorStore {
     let results: Array<{ id: string; distance: number }>;
 
     if (params.sourceType && params.sourceType !== 'all' && this.searchByTypeStmt) {
-      results = this.searchByTypeStmt.all(buffer, limit, params.sourceType, this.namespace) as unknown as Array<{ id: string; distance: number }>;
+      results = this.searchByTypeStmt.all(buffer, this.namespace, params.sourceType, limit) as unknown as Array<{ id: string; distance: number }>;
     } else if (this.searchAllStmt) {
-      results = this.searchAllStmt.all(buffer, limit, this.namespace) as unknown as Array<{ id: string; distance: number }>;
+      results = this.searchAllStmt.all(buffer, this.namespace, limit) as unknown as Array<{ id: string; distance: number }>;
     } else {
       return [];
     }

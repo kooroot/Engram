@@ -40,7 +40,7 @@ export function tokenize(name: string): Set<string> {
     normalizeName(name)
       .split(/\s+/)
       .map(t => t.replace(/[^\p{L}\p{N}\-_]/gu, '')) // strip punctuation
-      .filter(t => t.length >= 2) // drop single-char noise
+      .filter(t => t.length >= 1) // preserve single-char discriminators like "Phase 1" vs "Phase 2", "Option A" vs "Option B"
   );
 }
 
@@ -69,6 +69,10 @@ export interface DedupMatch {
 
 export interface DedupOptions {
   jaccardThreshold?: number;    // default 0.7
+  /** Minimum tokens required on the shorter side for token-subset matching. Default 2. */
+  minSubsetTokens?: number;
+  /** Minimum shorter/longer token ratio for token-subset matching. Default 0.5. */
+  minSubsetRatio?: number;
 }
 
 /**
@@ -133,9 +137,16 @@ export function matchProbes(
   const tEx = b.tokens;
 
   // Token-subset: shorter's tokens all present in longer's tokens.
+  // Require at least `minSubsetTokens` (default 2) and `minSubsetRatio` (default 0.5)
+  // so generic single-word names like "Redis" never collide with "Redis Cluster failover runbook".
+  const minSubsetTokens = opts.minSubsetTokens ?? 2;
+  const minSubsetRatio = opts.minSubsetRatio ?? 0.5;
   const [shorter, longer] = tIn.size <= tEx.size ? [tIn, tEx] : [tEx, tIn];
-  if (isSubset(shorter, longer)) {
-    return { reason: 'substring', score: shorter.size / longer.size };
+  if (shorter.size >= minSubsetTokens && isSubset(shorter, longer)) {
+    const ratio = shorter.size / longer.size;
+    if (ratio >= minSubsetRatio) {
+      return { reason: 'substring', score: ratio };
+    }
   }
 
   const threshold = opts.jaccardThreshold ?? 0.7;

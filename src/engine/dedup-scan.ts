@@ -116,14 +116,15 @@ export function findDedupClusters(
       if (pa !== pb) parent.set(pa, pb);
     };
 
-    // Per-pair dedup scores so we can surface the highest-signal one per source
-    const bestMatch = new Map<string, { other: string; match: { reason: 'exact' | 'substring' | 'jaccard' | 'semantic'; score: number } }>();
+    // Pairwise direct match lookup (storage-04: prevent unrelated nodes from
+    // being merged purely via transitive chaining through a shorter bridge node).
+    const pairKey = (x: string, y: string) => (x < y ? `${x}\0${y}` : `${y}\0${x}`);
+    const directMatches = new Map<string, { reason: 'exact' | 'substring' | 'jaccard' | 'semantic'; score: number }>();
     const recordMatch = (a: string, b: string, m: { reason: 'exact' | 'substring' | 'jaccard' | 'semantic'; score: number }) => {
       union(a, b);
-      const bestA = bestMatch.get(a);
-      if (!bestA || m.score > bestA.match.score) bestMatch.set(a, { other: b, match: m });
-      const bestB = bestMatch.get(b);
-      if (!bestB || m.score > bestB.match.score) bestMatch.set(b, { other: a, match: m });
+      const key = pairKey(a, b);
+      const prev = directMatches.get(key);
+      if (!prev || m.score > prev.score) directMatches.set(key, m);
     };
 
     // ── Tier 1: name-based ───────────────────────────────────
@@ -202,7 +203,7 @@ export function findDedupClusters(
         if (!va) continue;
         for (let j = i + 1; j < bucket.length; j++) {
           const b = bucket[j]!;
-          if (find(a.id) === find(b.id)) continue; // already in same cluster
+          if (directMatches.has(pairKey(a.id, b.id))) continue; // already directly matched
           const vb = getVec(b.id);
           if (!vb) continue;
           const cos = cosineSimilarity(va, vb);
@@ -225,31 +226,62 @@ export function findDedupClusters(
     for (const group of groups.values()) {
       if (group.length < 2) continue;
 
-      // Canonical target: max confidence, tiebreak earliest created_at
-      const sortedForTarget = [...group].sort((a, b) => {
+      // Star-cohesion partitioning: pick highest-confidence (tiebreak earliest
+      // created_at) unassigned node as canonical target, and attach ONLY nodes
+      // that have a DIRECT match edge to that target. Remaining nodes stay in
+      // `remaining` and may form their own separate cluster — preventing
+      // transitive bridge merges (`A — bridge — C` where A and C don't match).
+      let remaining = [...group].sort((a, b) => {
         if (b.confidence !== a.confidence) return b.confidence - a.confidence;
         return (a.created_at ?? '').localeCompare(b.created_at ?? '');
       });
-      const target = sortedForTarget[0]!;
 
-      const sources: DedupClusterSource[] = group
-        .filter(r => r.id !== target.id)
-        .map(r => {
-          const bm = bestMatch.get(r.id);
-          return {
-            id: r.id,
-            name: r.name,
-            matched_by: bm?.match.reason ?? 'jaccard',
-            score: bm?.match.score ?? 0,
-          };
-        });
+      while (remaining.length >= 2) {
+        const target = remaining[0]!;
+        const sources: DedupClusterSource[] = [];
+        const nextRemaining: typeof remaining = [];
 
-      clusters.push({
-        type,
-        target_id: target.id,
-        target_name: target.name,
-        sources,
-      });
+        // Exact-name twins of `target` are equivalent to `target` for direct-edge checks
+        // (so Tier 1 exact + Tier 2 semantic still combine into one cluster without allowing
+        // fuzzy subset bridges to chain unrelated nodes).
+        const exactEquivIds = new Set<string>([target.id]);
+        for (let idx = 1; idx < remaining.length; idx++) {
+          const cand = remaining[idx]!;
+          const dm = directMatches.get(pairKey(target.id, cand.id));
+          if (dm?.reason === 'exact') exactEquivIds.add(cand.id);
+        }
+
+        for (let idx = 1; idx < remaining.length; idx++) {
+          const cand = remaining[idx]!;
+          let dm = directMatches.get(pairKey(target.id, cand.id));
+          if (!dm) {
+            for (const eqId of exactEquivIds) {
+              const alt = directMatches.get(pairKey(eqId, cand.id));
+              if (alt && (!dm || alt.score > dm.score)) dm = alt;
+            }
+          }
+          if (dm) {
+            sources.push({
+              id: cand.id,
+              name: cand.name,
+              matched_by: dm.reason,
+              score: dm.score,
+            });
+          } else {
+            nextRemaining.push(cand);
+          }
+        }
+
+        if (sources.length > 0) {
+          clusters.push({
+            type,
+            target_id: target.id,
+            target_name: target.name,
+            sources,
+          });
+        }
+        remaining = nextRemaining;
+      }
     }
   }
 

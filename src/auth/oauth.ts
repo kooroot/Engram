@@ -17,7 +17,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Hono } from 'hono';
 import type { CallerContext } from '../policy/index.js';
 import type { DbAdapter } from '../db/driver.js';
-import { OAuthTokenStore, type StoredOAuthToken } from '../db/oauth-tokens.js';
+import { OAuthTokenStore, type ConsumeRefreshResult, type StoredOAuthToken } from '../db/oauth-tokens.js';
 import { log } from '../logger.js';
 import {
   sha256Digest,
@@ -54,6 +54,10 @@ export interface OAuthServerOptions {
   tokenTtlSeconds?: number;
   /** Rotating refresh token lifetime in seconds (default 2592000 = 30d). */
   refreshTokenTtlSeconds?: number;
+  /** Maximum absolute session lifetime across refresh rotations in seconds (default 7776000 = 90d). */
+  absoluteSessionTtlSeconds?: number;
+  /** Dynamic client registration TTL in seconds (default 7776000 = 90d). */
+  dynamicClientTtlSeconds?: number;
   /** Auth code lifetime in seconds (default 300 = 5m). */
   codeTtlSeconds?: number;
   /** Auto-approve pre-registered clients on GET /authorize (useful for tests/private tunnels). */
@@ -165,6 +169,8 @@ export class OAuth2Server {
 
   private readonly tokenTtlMs: number;
   private readonly refreshTokenTtlMs: number;
+  private readonly absoluteSessionTtlMs: number;
+  private readonly dynamicClientTtlMs: number;
   private readonly codeTtlMs: number;
   private readonly defaultNamespace: string;
   private readonly publicUrl?: string;
@@ -181,6 +187,8 @@ export class OAuth2Server {
     this.publicUrl = opts.publicUrl?.replace(/\/+$/, '');
     this.tokenTtlMs = (opts.tokenTtlSeconds ?? 86_400) * 1000;
     this.refreshTokenTtlMs = (opts.refreshTokenTtlSeconds ?? 30 * 86_400) * 1000;
+    this.absoluteSessionTtlMs = (opts.absoluteSessionTtlSeconds ?? 90 * 86_400) * 1000;
+    this.dynamicClientTtlMs = (opts.dynamicClientTtlSeconds ?? 90 * 86_400) * 1000;
     this.codeTtlMs = (opts.codeTtlSeconds ?? 300) * 1000;
     this.autoApprove = opts.autoApprove ?? (process.env['ENGRAM_OAUTH_AUTO_APPROVE'] === '1');
     this.approvalSecret = opts.approvalSecret ?? process.env['ENGRAM_OAUTH_APPROVAL_SECRET'];
@@ -191,8 +199,18 @@ export class OAuth2Server {
     this.trustProxy = Boolean(opts.trustProxy);
     this.tokenStore = opts.db ? new OAuthTokenStore(opts.db) : null;
 
+    // Reload persisted dynamic clients first (authz-07: survive server restarts),
+    // then overlay static config clients so static tokens.yaml always takes precedence.
+    if (this.tokenStore) {
+      this.tokenStore.pruneExpiredDynamicClients();
+      for (const dynClient of this.tokenStore.listDynamicClients()) {
+        this.clients.set(dynClient.client_id, dynClient);
+        this.dynamicClientIds.add(dynClient.client_id);
+      }
+    }
     for (const client of opts.clients) {
       this.clients.set(client.client_id, client);
+      this.dynamicClientIds.delete(client.client_id);
     }
 
     // Fail-closed guard: require ENGRAM_OAUTH_APPROVAL_SECRET for interactive /authorize
@@ -242,26 +260,50 @@ export class OAuth2Server {
     return false;
   }
 
-  /** Resolve a Bearer access token minted by `/token` into its `CallerContext`. */
+  private getClient(clientId: string): OAuthClientConfig | null {
+    const cached = this.clients.get(clientId);
+    if (cached) return cached;
+    if (this.tokenStore) {
+      const persisted = this.tokenStore.getDynamicClient(clientId);
+      if (persisted) {
+        this.clients.set(clientId, persisted);
+        this.dynamicClientIds.add(clientId);
+        return persisted;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolve a Bearer access token minted by `/token` into its LIVE `CallerContext`.
+   * Re-derives scopes from the active client config (authz-06) so deleting or
+   * narrowing a client in `tokens.yaml` takes effect immediately.
+   */
   resolveAccessToken(token: string): CallerContext | null {
     const digest = sha256Digest(token);
     const key = digest.toString('hex');
 
+    let record: StoredOAuthToken | null = null;
     if (this.tokenStore) {
-      const record = this.tokenStore.get(key, 'access');
-      if (!record) return null;
-      if (!timingSafeDigestEqual(Buffer.from(record.tokenDigestHex, 'hex'), digest)) return null;
-      return record.caller;
+      record = this.tokenStore.get(key, 'access');
+    } else {
+      const mem = this.memAccessTokens.get(key);
+      if (mem) {
+        if (mem.expiresAt <= Date.now()) {
+          this.memAccessTokens.delete(key);
+        } else {
+          record = mem;
+        }
+      }
     }
-
-    const record = this.memAccessTokens.get(key);
     if (!record) return null;
-    if (record.expiresAt <= Date.now()) {
-      this.memAccessTokens.delete(key);
-      return null;
-    }
     if (!timingSafeDigestEqual(Buffer.from(record.tokenDigestHex, 'hex'), digest)) return null;
-    return record.caller;
+
+    // Live client check: if a static client was removed from tokens.yaml (or a
+    // dynamic client expired), reject immediately and never honor stale scopes.
+    const liveClient = this.getClient(record.clientId);
+    if (!liveClient) return null;
+    return this.callerForClient(liveClient);
   }
 
   private saveToken(record: StoredOAuthToken): void {
@@ -276,19 +318,67 @@ export class OAuth2Server {
     }
   }
 
-  private consumeRefreshToken(token: string): StoredOAuthToken | null {
+  private revokeFamilyInMemory(familyId: string | null | undefined, clientId: string): void {
+    for (const map of [this.memAccessTokens, this.memRefreshTokens]) {
+      for (const [k, v] of map) {
+        if ((familyId && v.familyId === familyId) || (!familyId && v.clientId === clientId)) {
+          map.delete(k);
+        }
+      }
+    }
+  }
+
+  private consumeRefreshToken(token: string): ConsumeRefreshResult {
     const digest = sha256Digest(token);
     const key = digest.toString('hex');
 
     if (this.tokenStore) {
-      return this.tokenStore.consume(key, 'refresh');
+      return this.tokenStore.consumeRefresh(key);
     }
 
     const record = this.memRefreshTokens.get(key);
-    this.memRefreshTokens.delete(key);
-    if (!record || record.expiresAt <= Date.now()) return null;
-    if (!timingSafeDigestEqual(Buffer.from(record.tokenDigestHex, 'hex'), digest)) return null;
-    return record;
+    if (!record) return { status: 'invalid' };
+    if (!timingSafeDigestEqual(Buffer.from(record.tokenDigestHex, 'hex'), digest)) {
+      return { status: 'invalid' };
+    }
+    if (record.consumedAt != null) {
+      this.revokeFamilyInMemory(record.familyId, record.clientId);
+      return { status: 'reused', familyId: record.familyId ?? null, clientId: record.clientId };
+    }
+    const now = Date.now();
+    if (record.expiresAt <= now || (record.absoluteExpiresAt != null && record.absoluteExpiresAt <= now)) {
+      this.memRefreshTokens.delete(key);
+      return { status: 'expired' };
+    }
+    this.memRefreshTokens.set(key, { ...record, consumedAt: now });
+    return { status: 'ok', token: record };
+  }
+
+  /** Revoke a single token (and its entire family if it is a refresh token). */
+  revokeToken(token: string): boolean {
+    const digestHex = sha256Digest(token).toString('hex');
+    if (this.tokenStore) {
+      const existing = this.tokenStore.getAny(digestHex);
+      if (!existing) return false;
+      if (existing.kind === 'refresh' && existing.familyId) {
+        this.tokenStore.revokeFamily(existing.familyId);
+      } else {
+        this.tokenStore.revoke(digestHex);
+      }
+      return true;
+    }
+    const acc = this.memAccessTokens.get(digestHex);
+    if (acc) {
+      this.memAccessTokens.delete(digestHex);
+      return true;
+    }
+    const ref = this.memRefreshTokens.get(digestHex);
+    if (ref) {
+      if (ref.familyId) this.revokeFamilyInMemory(ref.familyId, ref.clientId);
+      else this.memRefreshTokens.delete(digestHex);
+      return true;
+    }
+    return false;
   }
 
   private callerForClient(client: OAuthClientConfig): CallerContext {
@@ -312,7 +402,11 @@ export class OAuth2Server {
 
   private issueTokenResponse(
     client: OAuthClientConfig,
-    opts: { includeRefresh: boolean; callerOverride?: CallerContext },
+    opts: {
+      includeRefresh: boolean;
+      familyId?: string | null;
+      absoluteExpiresAt?: number | null;
+    },
   ): {
     access_token: string;
     token_type: 'Bearer';
@@ -322,8 +416,12 @@ export class OAuth2Server {
   } {
     this.sweepExpired();
     const now = Date.now();
-    const caller = opts.callerOverride ?? this.callerForClient(client);
+    // Always derive caller from current live client config (authz-06)
+    const caller = this.callerForClient(client);
+    const familyId = opts.familyId ?? generateToken('fam');
+    const absoluteExpiresAt = opts.absoluteExpiresAt ?? (now + this.absoluteSessionTtlMs);
 
+    const accessExpiresAt = Math.min(now + this.tokenTtlMs, absoluteExpiresAt);
     const accessToken = generateToken('eng_oa');
     const accessDigestHex = sha256Digest(accessToken).toString('hex');
     this.saveToken({
@@ -331,26 +429,31 @@ export class OAuth2Server {
       kind: 'access',
       clientId: client.client_id,
       caller,
-      expiresAt: now + this.tokenTtlMs,
+      expiresAt: accessExpiresAt,
+      familyId,
+      absoluteExpiresAt,
     });
 
     let refreshToken: string | undefined;
-    if (opts.includeRefresh) {
+    if (opts.includeRefresh && absoluteExpiresAt > now) {
       refreshToken = generateToken('eng_or');
       const refreshDigestHex = sha256Digest(refreshToken).toString('hex');
+      const refreshExpiresAt = Math.min(now + this.refreshTokenTtlMs, absoluteExpiresAt);
       this.saveToken({
         tokenDigestHex: refreshDigestHex,
         kind: 'refresh',
         clientId: client.client_id,
         caller,
-        expiresAt: now + this.refreshTokenTtlMs,
+        expiresAt: refreshExpiresAt,
+        familyId,
+        absoluteExpiresAt,
       });
     }
 
     return {
       access_token: accessToken,
       token_type: 'Bearer',
-      expires_in: Math.floor(this.tokenTtlMs / 1000),
+      expires_in: Math.max(1, Math.floor((accessExpiresAt - now) / 1000)),
       scope: [...new Set([...caller.readScopes, ...caller.writeScopes])].join(' '),
       ...(refreshToken ? { refresh_token: refreshToken } : {}),
     };
@@ -379,6 +482,16 @@ export class OAuth2Server {
     for (const [k, v] of this.pendingConsents) if (v.expiresAt <= now) this.pendingConsents.delete(k);
     if (this.tokenStore) {
       this.tokenStore.pruneExpired(now);
+      const prunedClients = this.tokenStore.pruneExpiredDynamicClients(now);
+      if (prunedClients > 0) {
+        const live = new Set(this.tokenStore.listDynamicClients(now).map(c => c.client_id));
+        for (const id of [...this.dynamicClientIds]) {
+          if (!live.has(id)) {
+            this.dynamicClientIds.delete(id);
+            this.clients.delete(id);
+          }
+        }
+      }
     } else {
       for (const [k, v] of this.memAccessTokens) if (v.expiresAt <= now) this.memAccessTokens.delete(k);
       for (const [k, v] of this.memRefreshTokens) if (v.expiresAt <= now) this.memRefreshTokens.delete(k);
@@ -411,6 +524,7 @@ export class OAuth2Server {
         issuer,
         authorization_endpoint: `${issuer}/authorize`,
         token_endpoint: `${issuer}/token`,
+        revocation_endpoint: `${issuer}/revoke`,
         ...(this.dynamicRegistration ? { registration_endpoint: `${issuer}/register` } : {}),
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials'],
@@ -471,6 +585,9 @@ export class OAuth2Server {
       };
       this.clients.set(clientId, newClient);
       this.dynamicClientIds.add(clientId);
+      if (this.tokenStore) {
+        this.tokenStore.saveDynamicClient(newClient, Date.now() + this.dynamicClientTtlMs);
+      }
       return c.json({
         client_id: clientId,
         redirect_uris: redirectUris,
@@ -496,7 +613,7 @@ export class OAuth2Server {
       const codeChallengeMethod = c.req.query('code_challenge_method') ?? '';
       const state = c.req.query('state');
 
-      const client = this.clients.get(clientId);
+      const client = this.getClient(clientId);
       if (!client) {
         return c.json({ error: 'unauthorized_client', error_description: 'Unknown client_id' }, 400);
       }
@@ -575,7 +692,7 @@ export class OAuth2Server {
       if (!consent || consent.expiresAt <= Date.now()) {
         return c.json({ error: 'invalid_request', error_description: 'Expired or invalid authorization request' }, 400);
       }
-      const client = this.clients.get(consent.clientId);
+      const client = this.getClient(consent.clientId);
       if (!client) return c.json({ error: 'unauthorized_client' }, 400);
 
       const target = new URL(consent.redirectUri);
@@ -633,7 +750,7 @@ export class OAuth2Server {
 
       const grantType = params['grant_type'];
       const clientId = params['client_id'] ?? '';
-      const client = this.clients.get(clientId);
+      const client = this.getClient(clientId);
       if (!client) {
         return c.json({ error: 'invalid_client' }, 401);
       }
@@ -675,12 +792,27 @@ export class OAuth2Server {
         if (!refreshTok) {
           return c.json({ error: 'invalid_request', error_description: 'refresh_token required' }, 400);
         }
-        const record = this.consumeRefreshToken(refreshTok);
-        if (!record || record.clientId !== client.client_id) {
+        const consumed = this.consumeRefreshToken(refreshTok);
+        if (consumed.status === 'reused') {
+          log.warn('oauth_refresh_reuse_detected', {
+            client_id: consumed.clientId,
+            family_id: consumed.familyId,
+          });
+          return c.json({
+            error: 'invalid_grant',
+            error_description: 'Refresh token reuse detected — token family revoked',
+          }, 400);
+        }
+        if (consumed.status !== 'ok' || consumed.token.clientId !== client.client_id) {
           return c.json({ error: 'invalid_grant', error_description: 'Invalid, expired, or already used refresh_token' }, 400);
         }
-        // Issue a fresh access token AND rotate the refresh token (single-use per OAuth 2.1)
-        return c.json(this.issueTokenResponse(client, { includeRefresh: true, callerOverride: record.caller }));
+        // Issue a fresh access token AND rotate the refresh token, preserving the family & absolute expiry
+        // while re-deriving caller scopes from the current live client config.
+        return c.json(this.issueTokenResponse(client, {
+          includeRefresh: true,
+          familyId: consumed.token.familyId,
+          absoluteExpiresAt: consumed.token.absoluteExpiresAt,
+        }));
       }
 
       if (grantType === 'client_credentials') {
@@ -694,6 +826,65 @@ export class OAuth2Server {
       }
 
       return c.json({ error: 'unsupported_grant_type' }, 400);
+    });
+
+    // RFC 7009: OAuth 2.0 Token Revocation Endpoint (authz-06)
+    app.post('/revoke', async (c) => {
+      let params: Record<string, string> = {};
+      const ct = c.req.header('content-type') ?? '';
+      try {
+        if (ct.includes('application/json')) {
+          const json = await c.req.json() as Record<string, unknown>;
+          for (const [k, v] of Object.entries(json)) {
+            if (typeof v === 'string') params[k] = v;
+          }
+        } else {
+          const body = await c.req.parseBody();
+          for (const [k, v] of Object.entries(body)) {
+            if (typeof v === 'string') params[k] = v;
+          }
+        }
+      } catch {
+        return c.json({ error: 'invalid_request' }, 400);
+      }
+
+      const authHeader = c.req.header('authorization') ?? '';
+      if (authHeader.startsWith('Basic ')) {
+        const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
+        const sep = decoded.indexOf(':');
+        if (sep > 0) {
+          params['client_id'] = params['client_id'] ?? decoded.slice(0, sep);
+          params['client_secret'] = params['client_secret'] ?? decoded.slice(sep + 1);
+        }
+      }
+
+      const token = params['token'] ?? '';
+      if (!token) {
+        return c.json({ error: 'invalid_request', error_description: 'token parameter required' }, 400);
+      }
+
+      const digestHex = sha256Digest(token).toString('hex');
+      const existing = this.tokenStore
+        ? this.tokenStore.getAny(digestHex)
+        : (this.memAccessTokens.get(digestHex) ?? this.memRefreshTokens.get(digestHex) ?? null);
+
+      if (existing) {
+        const ownerClient = this.getClient(existing.clientId);
+        // If a client_id was supplied, it must match the token owner
+        if (params['client_id'] && params['client_id'] !== existing.clientId) {
+          return c.json({ error: 'invalid_client' }, 401);
+        }
+        // If the owning client is confidential, require its client_secret
+        if (ownerClient && (ownerClient.client_secret || ownerClient.client_secret_sha256)) {
+          if (!this.verifyClientSecret(ownerClient, params['client_secret'])) {
+            return c.json({ error: 'invalid_client' }, 401);
+          }
+        }
+        this.revokeToken(token);
+      }
+
+      // Per RFC 7009 §2.2, return 200 OK whether the token was active or already unknown
+      return c.json({ revoked: true }, 200);
     });
   }
 }

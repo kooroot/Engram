@@ -113,6 +113,7 @@ interface RawBunStatement {
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
   run(...params: unknown[]): { changes: number; lastInsertRowid: number | bigint };
+  finalize?: () => void;
 }
 
 interface RawBunTransaction<F extends (...args: any[]) => any> {
@@ -134,18 +135,33 @@ interface RawBunDatabase {
 class BunSqliteAdapter implements DbAdapter {
   readonly driver = 'bun:sqlite' as const;
   private changesStmt: RawBunStatement | null = null;
+  private readonly trackedStmts: Array<WeakRef<RawBunStatement>> = [];
 
   constructor(private readonly raw: RawBunDatabase) {}
 
+  private trackStmt(stmt: RawBunStatement): RawBunStatement {
+    if (this.trackedStmts.length >= 1024) {
+      let w = 0;
+      for (let i = 0; i < this.trackedStmts.length; i++) {
+        if (this.trackedStmts[i]!.deref() !== undefined) {
+          this.trackedStmts[w++] = this.trackedStmts[i]!;
+        }
+      }
+      this.trackedStmts.length = w;
+    }
+    this.trackedStmts.push(new WeakRef(stmt));
+    return stmt;
+  }
+
   private getChangesStmt(): RawBunStatement {
     if (!this.changesStmt) {
-      this.changesStmt = this.raw.prepare('SELECT changes() AS c');
+      this.changesStmt = this.trackStmt(this.raw.prepare('SELECT changes() AS c'));
     }
     return this.changesStmt;
   }
 
   prepare(sql: string): DbStatement {
-    const stmt = this.raw.prepare(sql);
+    const stmt = this.trackStmt(this.raw.prepare(sql));
     const getChangesStmt = () => this.getChangesStmt();
     return {
       get(...params: unknown[]): unknown {
@@ -182,15 +198,17 @@ class BunSqliteAdapter implements DbAdapter {
   pragma(expr: string): unknown {
     const trimmed = expr.trim();
     const sql = `PRAGMA ${trimmed}`;
-    // Pragmas that assign values (e.g. `journal_mode = WAL`, `busy_timeout = 5000`)
-    // or run actions (`wal_checkpoint(TRUNCATE)`, `optimize`) work via query().all()
-    // when returning rows, or exec() when void. query().all() handles both safely.
+    // Use prepare()+finalize() instead of raw.query() so PRAGMA statements are
+    // never pinned in Bun's statement cache (allowing immediate fd release on close).
+    let stmt: RawBunStatement | null = null;
     try {
-      const rows = this.raw.query(sql).all();
-      return rows;
+      stmt = this.raw.prepare(sql);
+      return stmt.all();
     } catch {
       this.raw.exec(sql);
       return undefined;
+    } finally {
+      try { stmt?.finalize?.(); } catch { /* ignore */ }
     }
   }
 
@@ -203,6 +221,16 @@ class BunSqliteAdapter implements DbAdapter {
   }
 
   close(): void {
+    // Finalize any still-live prepared statements so bun:sqlite releases the
+    // WAL/-shm file descriptors immediately instead of deferring until GC.
+    for (const ref of this.trackedStmts) {
+      const stmt = ref.deref();
+      if (stmt) {
+        try { stmt.finalize?.(); } catch { /* ignore */ }
+      }
+    }
+    this.trackedStmts.length = 0;
+    this.changesStmt = null;
     this.raw.close();
   }
 }
