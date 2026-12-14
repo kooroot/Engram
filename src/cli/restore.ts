@@ -73,18 +73,45 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
     }
   }
 
-  if (!opts.noSafetyBackup) {
-    console.log(chalk.dim('  Creating safety backup of current state...'));
-    createBackup(core, { label: 'pre-restore', silent: true });
-  }
-
-  // Close DB connections so we can overwrite the files cleanly.
-  core.close();
-
   const main = path.join(core.config.dataDir, core.config.dbFilename);
   const vec  = path.join(core.config.dataDir, core.config.vecDbFilename);
   const backupMain = path.join(target.path, core.config.dbFilename);
   const backupVec  = path.join(target.path, core.config.vecDbFilename);
+
+  if (!fs.existsSync(backupMain)) {
+    throw new Error(`Backup '${target.id}' is missing main database file: ${backupMain}`);
+  }
+
+  if (!opts.noSafetyBackup) {
+    console.log(chalk.dim('  Creating safety backup of current state...'));
+    // Protect target.id from pruning so restoring the oldest backup can never delete itself!
+    createBackup(core, {
+      label: 'pre-restore',
+      silent: true,
+      protectIds: new Set([target.id]),
+    });
+  }
+
+  // Re-verify the source backup still exists before closing or mutating live DB files.
+  if (!fs.existsSync(backupMain)) {
+    throw new Error(`Backup '${target.id}' disappeared before restore could copy it: ${backupMain}`);
+  }
+
+  // Stage copies to temp files in dataDir first so atomic rename never leaves a half-written DB.
+  const tmpMain = `${main}.restore-tmp-${process.pid}`;
+  const tmpVec  = `${vec}.restore-tmp-${process.pid}`;
+  const hasBackupVec = fs.existsSync(backupVec);
+  try {
+    fs.copyFileSync(backupMain, tmpMain);
+    if (hasBackupVec) fs.copyFileSync(backupVec, tmpVec);
+  } catch (err) {
+    try { if (fs.existsSync(tmpMain)) fs.unlinkSync(tmpMain); } catch { /* ignore */ }
+    try { if (fs.existsSync(tmpVec)) fs.unlinkSync(tmpVec); } catch { /* ignore */ }
+    throw err;
+  }
+
+  // Close DB connections so we can overwrite the files cleanly.
+  core.close();
 
   // Remove WAL/SHM files so the restored DB isn't blended with stale journal.
   for (const ext of ['-wal', '-shm']) {
@@ -95,8 +122,10 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
     }
   }
 
-  if (fs.existsSync(backupMain)) fs.copyFileSync(backupMain, main);
-  if (fs.existsSync(backupVec))  fs.copyFileSync(backupVec, vec);
+  fs.renameSync(tmpMain, main);
+  if (hasBackupVec) {
+    fs.renameSync(tmpVec, vec);
+  }
 
   console.log(chalk.green(`✓ Restored from ${target.id}`));
   if (!opts.noSafetyBackup) {

@@ -66,6 +66,10 @@ export interface OAuthServerOptions {
   maxDynamicClients?: number;
   /** Maximum pending consent forms / auth codes held in memory at once. Default 500. */
   maxPendingAuth?: number;
+  /** Host address the HTTP server is bound to (e.g. "127.0.0.1" vs "0.0.0.0"). */
+  bindHost?: string;
+  /** Whether reverse-proxy headers (X-Forwarded-Host) are trusted. */
+  trustProxy?: boolean;
 }
 
 const MAX_REDIRECT_URIS_PER_CLIENT = 10;
@@ -86,14 +90,31 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
+/**
+ * True ONLY for genuine loopback addresses.
+ * Wildcard bind addresses (`0.0.0.0`, `::`) are NOT loopback.
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   return h === 'localhost'
     || h === '127.0.0.1'
     || h === '::1'
-    || h === '[::1]'
-    || h === '0.0.0.0'
     || h.endsWith('.localhost');
+}
+
+/** Extract hostname (without port) from a Host / X-Forwarded-Host header value. */
+export function extractHostnameFromHostHeader(hostHeader?: string | null): string | null {
+  if (!hostHeader) return null;
+  const first = hostHeader.split(',')[0]?.trim();
+  if (!first) return null;
+  // Bracketed IPv6 e.g. [::1]:3333
+  if (first.startsWith('[')) {
+    const close = first.indexOf(']');
+    return close > 1 ? first.slice(1, close).toLowerCase() : null;
+  }
+  const colon = first.indexOf(':');
+  const host = colon >= 0 ? first.slice(0, colon) : first;
+  return host ? host.toLowerCase() : null;
 }
 
 /** True when a configured URL points to a non-loopback public host. */
@@ -152,6 +173,7 @@ export class OAuth2Server {
   private readonly dynamicRegistration: boolean;
   private readonly maxDynamicClients: number;
   private readonly maxPendingAuth: number;
+  private readonly trustProxy: boolean;
   readonly isAuthorizeFailClosed: boolean;
 
   constructor(opts: OAuthServerOptions) {
@@ -166,28 +188,58 @@ export class OAuth2Server {
       ?? (process.env['ENGRAM_OAUTH_DYNAMIC_REGISTRATION'] === '1');
     this.maxDynamicClients = opts.maxDynamicClients ?? 50;
     this.maxPendingAuth = opts.maxPendingAuth ?? 500;
+    this.trustProxy = Boolean(opts.trustProxy);
     this.tokenStore = opts.db ? new OAuthTokenStore(opts.db) : null;
 
     for (const client of opts.clients) {
       this.clients.set(client.client_id, client);
     }
 
-    // Fail-closed guard: when exposed on a public non-loopback URL with OAuth
-    // interactive consent, require ENGRAM_OAUTH_APPROVAL_SECRET so third parties
-    // cannot simply click "Approve" in a browser to mint tokens.
+    // Fail-closed guard: require ENGRAM_OAUTH_APPROVAL_SECRET for interactive /authorize
+    // whenever the server is exposed on a public URL, bound to a non-loopback interface,
+    // or allows RFC 7591 dynamic client registration (otherwise any caller reaching the
+    // port can self-register and click Approve to mint access + refresh tokens).
     const isPublic = isPublicNonLoopbackUrl(this.publicUrl);
-    this.isAuthorizeFailClosed = isPublic && !this.approvalSecret && !this.autoApprove;
+    const isNonLoopbackBind = Boolean(opts.bindHost && !isLoopbackHost(opts.bindHost));
+    this.isAuthorizeFailClosed = !this.approvalSecret && !this.autoApprove
+      && (isPublic || isNonLoopbackBind || this.dynamicRegistration);
     if (this.isAuthorizeFailClosed) {
       log.warn('oauth_authorize_fail_closed', {
         publicUrl: this.publicUrl,
-        hint: 'Set ENGRAM_OAUTH_APPROVAL_SECRET to enable interactive /authorize on a public URL.',
+        bindHost: opts.bindHost,
+        dynamicRegistration: this.dynamicRegistration,
+        hint: 'Set ENGRAM_OAUTH_APPROVAL_SECRET to enable interactive /authorize.',
       });
-    } else if (isPublic && this.autoApprove) {
+    } else if ((isPublic || isNonLoopbackBind) && this.autoApprove) {
       log.warn('oauth_auto_approve_on_public_url', {
         publicUrl: this.publicUrl,
-        hint: 'ENGRAM_OAUTH_AUTO_APPROVE=1 is active on a public URL — ensure network-level access control.',
+        bindHost: opts.bindHost,
+        hint: 'ENGRAM_OAUTH_AUTO_APPROVE=1 is active on a non-loopback endpoint — ensure network-level access control.',
       });
     }
+  }
+
+  get isDynamicRegistrationEnabled(): boolean {
+    return this.dynamicRegistration;
+  }
+
+  private isRequestAuthorizeBlocked(c: { req: { url: string; header: (name: string) => string | undefined } }): boolean {
+    if (this.isAuthorizeFailClosed) return true;
+    if (this.approvalSecret || this.autoApprove) return false;
+    // Even if publicUrl/bindHost were omitted, fail closed whenever the actual request
+    // arrived via a non-loopback Host or forwarded host (e.g. reverse proxy / tunnel).
+    const reqHostname = (() => {
+      try { return new URL(c.req.url).hostname; } catch { return ''; }
+    })();
+    const hostHeader = extractHostnameFromHostHeader(c.req.header('host'));
+    const fwdHost = this.trustProxy
+      ? extractHostnameFromHostHeader(c.req.header('x-forwarded-host'))
+      : null;
+
+    if (fwdHost && !isLoopbackHost(fwdHost)) return true;
+    if (hostHeader && !isLoopbackHost(hostHeader)) return true;
+    if (reqHostname && !isLoopbackHost(reqHostname)) return true;
+    return false;
   }
 
   /** Resolve a Bearer access token minted by `/token` into its `CallerContext`. */
@@ -428,12 +480,12 @@ export class OAuth2Server {
       }, 201);
     });
 
-    // OAuth 2.1 Authorization Endpoint (PKCE S256 mandatory + public fail-closed)
+    // OAuth 2.1 Authorization Endpoint (PKCE S256 mandatory + public/DCR fail-closed)
     app.get('/authorize', (c) => {
-      if (this.isAuthorizeFailClosed) {
+      if (this.isRequestAuthorizeBlocked(c)) {
         return c.json({
           error: 'server_configuration_error',
-          error_description: 'Interactive /authorize is disabled on a public URL without ENGRAM_OAUTH_APPROVAL_SECRET',
+          error_description: 'Interactive /authorize requires ENGRAM_OAUTH_APPROVAL_SECRET on public, non-loopback, or dynamic-registration servers',
         }, 503);
       }
 
@@ -507,10 +559,10 @@ export class OAuth2Server {
     });
 
     app.post('/authorize', async (c) => {
-      if (this.isAuthorizeFailClosed) {
+      if (this.isRequestAuthorizeBlocked(c)) {
         return c.json({
           error: 'server_configuration_error',
-          error_description: 'Interactive /authorize is disabled on a public URL without ENGRAM_OAUTH_APPROVAL_SECRET',
+          error_description: 'Interactive /authorize requires ENGRAM_OAUTH_APPROVAL_SECRET on public, non-loopback, or dynamic-registration servers',
         }, 503);
       }
 

@@ -185,8 +185,33 @@ export function importBundle(
     VALUES (?, ?, ?, ?, ?, ?)
   `);
 
+  const eventExistsStmt = core.db.prepare('SELECT 1 FROM events WHERE id = ?');
+
   const txn = core.db.transaction(() => {
-    // Pass 1: nodes
+    // Pass 1: events FIRST so nodes/edges/history can remap event_id cleanly
+    // under PRAGMA foreign_keys = ON even when importing into a brand-new DB.
+    const eventIdMap = new Map<number, number>();
+    for (const event of bundle.events) {
+      const info = insertEvent.run(
+        event.timestamp, event.type, event.source, event.session_id,
+        JSON.stringify(event.content),
+        event.state_ref ? JSON.stringify(event.state_ref) : null,
+        event.checksum, targetNs
+      );
+      if (typeof event.id === 'number') {
+        eventIdMap.set(event.id, Number(info.lastInsertRowid));
+      }
+      result.importedEvents++;
+    }
+
+    const resolveEventId = (origId: number | null | undefined): number | null => {
+      if (origId == null) return null;
+      const mapped = eventIdMap.get(origId);
+      if (mapped !== undefined) return mapped;
+      return eventExistsStmt.get(origId) ? origId : null;
+    };
+
+    // Pass 2: nodes
     for (const node of bundle.nodes) {
       let destId = node.id;
       if (strategy === 'reassign') {
@@ -225,12 +250,12 @@ export function importBundle(
       stmt.run(
         destId, node.type, node.name, propsStr, node.summary,
         node.confidence, node.created_at, node.updated_at, node.version,
-        node.archived ? 1 : 0, node.event_id, targetNs
+        node.archived ? 1 : 0, resolveEventId(node.event_id), targetNs
       );
       result.importedNodes++;
     }
 
-    // Pass 2: edges (remap source/target if reassigned)
+    // Pass 3: edges (remap source/target if reassigned)
     const findEdgeAnywhere = core.db.prepare('SELECT namespace FROM edges WHERE id = ?');
     for (const edge of bundle.edges) {
       const srcId = idMap.get(edge.source_id) ?? edge.source_id;
@@ -251,20 +276,9 @@ export function importBundle(
         edgeId, srcId, edge.predicate, tgtId,
         JSON.stringify(edge.properties), edge.confidence,
         edge.created_at, edge.updated_at, edge.version,
-        edge.archived ? 1 : 0, edge.event_id, targetNs
+        edge.archived ? 1 : 0, resolveEventId(edge.event_id), targetNs
       );
       result.importedEdges++;
-    }
-
-    // Pass 3: events (keep original for audit, don't re-chain)
-    for (const event of bundle.events) {
-      insertEvent.run(
-        event.timestamp, event.type, event.source, event.session_id,
-        JSON.stringify(event.content),
-        event.state_ref ? JSON.stringify(event.state_ref) : null,
-        event.checksum, targetNs
-      );
-      result.importedEvents++;
     }
 
     // Pass 4: history
@@ -272,7 +286,7 @@ export function importBundle(
       const nodeId = idMap.get(h.node_id) ?? h.node_id;
       insertHistory.run(
         nodeId, h.version, JSON.stringify(h.properties),
-        h.changed_by, targetNs, h.timestamp
+        resolveEventId(h.changed_by), targetNs, h.timestamp
       );
     }
   });

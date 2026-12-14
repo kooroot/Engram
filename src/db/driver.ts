@@ -133,15 +133,20 @@ interface RawBunDatabase {
 
 class BunSqliteAdapter implements DbAdapter {
   readonly driver = 'bun:sqlite' as const;
-  private readonly changesStmt: RawBunStatement;
+  private changesStmt: RawBunStatement | null = null;
 
-  constructor(private readonly raw: RawBunDatabase) {
-    this.changesStmt = raw.prepare('SELECT changes() AS c');
+  constructor(private readonly raw: RawBunDatabase) {}
+
+  private getChangesStmt(): RawBunStatement {
+    if (!this.changesStmt) {
+      this.changesStmt = this.raw.prepare('SELECT changes() AS c');
+    }
+    return this.changesStmt;
   }
 
   prepare(sql: string): DbStatement {
     const stmt = this.raw.prepare(sql);
-    const changesStmt = this.changesStmt;
+    const getChangesStmt = () => this.getChangesStmt();
     return {
       get(...params: unknown[]): unknown {
         // bun:sqlite returns null for no-row; normalize to undefined to match
@@ -159,7 +164,7 @@ class BunSqliteAdapter implements DbAdapter {
         // which inflates counts when FTS5 triggers touch shadow tables. Query
         // SQLite's exact sqlite3_changes() when > 1 so DML counts stay exact.
         if (changes > 1) {
-          const exact = changesStmt.get() as { c: number } | null;
+          const exact = getChangesStmt().get() as { c: number } | null;
           if (exact && typeof exact.c === 'number') changes = exact.c;
         }
         return {

@@ -91,6 +91,8 @@ export interface CallerResolverOptions {
   tokensConfig?: TokensFileConfig;
   /** Optional dynamic token lookup (used by OAuth 2.1 issued access tokens). */
   resolveDynamicToken?: (token: string) => CallerContext | null;
+  /** True when OAuth 2.1 Dynamic Client Registration is enabled (requires auth even without static tokens). */
+  oauthDynamicRegistration?: boolean;
 }
 
 /**
@@ -105,10 +107,12 @@ export class CallerResolver {
   private readonly oauthClients: OAuthClientConfig[] = [];
   private readonly defaultNamespace: string;
   private readonly resolveDynamicToken?: (token: string) => CallerContext | null;
+  private readonly oauthDynamicRegistration: boolean;
 
   constructor(opts: CallerResolverOptions) {
     this.defaultNamespace = opts.defaultNamespace;
     this.resolveDynamicToken = opts.resolveDynamicToken;
+    this.oauthDynamicRegistration = Boolean(opts.oauthDynamicRegistration);
 
     if (opts.tokensConfig) {
       for (const entry of opts.tokensConfig.tokens) {
@@ -149,7 +153,9 @@ export class CallerResolver {
 
   /** True if any authentication mechanism is configured. */
   get isAuthRequired(): boolean {
-    return this.compiledTokens.length > 0 || this.oauthClients.length > 0;
+    return this.compiledTokens.length > 0
+      || this.oauthClients.length > 0
+      || this.oauthDynamicRegistration;
   }
 
   get configuredOAuthClients(): ReadonlyArray<OAuthClientConfig> {

@@ -49,6 +49,7 @@ const WRITE_TOOLS = new Set([
   'log_event',
   'engram_pin_rule',
   'engram_handoff_write',
+  'import_bundle',
 ]);
 
 /**

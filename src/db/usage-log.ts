@@ -84,14 +84,34 @@ export class UsageLog {
     }
   }
 
-  totals(sinceMs: number, namespace?: string): UsageTotals {
+  totals(sinceMs: number, namespace?: string | ReadonlyArray<string>): UsageTotals {
+    if (Array.isArray(namespace)) {
+      if (namespace.length === 0) return { calls: 0, tokens: 0, durationMs: 0 };
+      const ph = namespace.map(() => '?').join(', ');
+      const row = this.db.prepare(`
+        SELECT COUNT(*) AS calls,
+               COALESCE(SUM(est_tokens), 0) AS tokens,
+               COALESCE(SUM(duration_ms), 0) AS duration_ms
+        FROM usage_log WHERE ts >= ? AND namespace IN (${ph})
+      `).get(sinceMs, ...namespace) as { calls: number; tokens: number; duration_ms: number };
+      return { calls: row.calls, tokens: row.tokens, durationMs: row.duration_ms };
+    }
     const row = (namespace
       ? this.totalsNsStmt.get(sinceMs, namespace)
       : this.totalsStmt.get(sinceMs)) as { calls: number; tokens: number; duration_ms: number };
     return { calls: row.calls, tokens: row.tokens, durationMs: row.duration_ms };
   }
 
-  byTool(sinceMs: number, namespace?: string): UsageByTool[] {
+  byTool(sinceMs: number, namespace?: string | ReadonlyArray<string>): UsageByTool[] {
+    if (Array.isArray(namespace)) {
+      if (namespace.length === 0) return [];
+      const ph = namespace.map(() => '?').join(', ');
+      const rows = this.db.prepare(
+        `SELECT tool, COUNT(*) AS calls, COALESCE(SUM(est_tokens),0) AS tokens, COALESCE(SUM(duration_ms),0) AS duration_ms
+         FROM usage_log WHERE ts >= ? AND namespace IN (${ph}) GROUP BY tool ORDER BY tokens DESC`,
+      ).all(sinceMs, ...namespace) as Array<{ tool: string; calls: number; tokens: number; duration_ms: number }>;
+      return rows.map(r => ({ tool: r.tool, calls: r.calls, tokens: r.tokens, durationMs: r.duration_ms }));
+    }
     const sql = namespace
       ? `SELECT tool, COUNT(*) AS calls, COALESCE(SUM(est_tokens),0) AS tokens, COALESCE(SUM(duration_ms),0) AS duration_ms
          FROM usage_log WHERE ts >= ? AND namespace = ? GROUP BY tool ORDER BY tokens DESC`
@@ -125,7 +145,28 @@ export class UsageLog {
     return this.db.prepare(sql).all(sinceMs) as UsageByNamespace[];
   }
 
-  byAgent(sinceMs: number, namespace?: string): UsageByAgent[] {
+  byAgent(sinceMs: number, namespace?: string | ReadonlyArray<string>): UsageByAgent[] {
+    if (Array.isArray(namespace)) {
+      if (namespace.length === 0) return [];
+      const ph = namespace.map(() => '?').join(', ');
+      const rows = this.db.prepare(
+        `SELECT COALESCE(agent_id, 'unknown') AS agent_id, COUNT(*) AS calls,
+                COALESCE(SUM(est_tokens),0) AS tokens, COALESCE(SUM(duration_ms),0) AS duration_ms
+         FROM usage_log WHERE ts >= ? AND namespace IN (${ph})
+         GROUP BY agent_id ORDER BY tokens DESC`,
+      ).all(sinceMs, ...namespace) as Array<{
+        agent_id: string;
+        calls: number;
+        tokens: number;
+        duration_ms: number;
+      }>;
+      return rows.map(r => ({
+        agent_id: r.agent_id,
+        calls: r.calls,
+        tokens: r.tokens,
+        durationMs: r.duration_ms,
+      }));
+    }
     const sql = namespace
       ? `SELECT COALESCE(agent_id, 'unknown') AS agent_id, COUNT(*) AS calls,
                 COALESCE(SUM(est_tokens),0) AS tokens, COALESCE(SUM(duration_ms),0) AS duration_ms

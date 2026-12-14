@@ -12,6 +12,7 @@ import { ENGRAM_VERSION } from '../version.js';
 import {
   authorizeCaller,
   EngramPolicyError,
+  scopeAllowed,
   ScopeOnlyPolicyService,
   type CallerContext,
   type PolicyHookService,
@@ -22,7 +23,11 @@ import {
   resolveTokensFilePath,
   type TokensFileConfig,
 } from '../auth/tokens.js';
-import { OAuth2Server } from '../auth/oauth.js';
+import {
+  extractHostnameFromHostHeader,
+  isLoopbackHost,
+  OAuth2Server,
+} from '../auth/oauth.js';
 import { StreamableMcpRouter } from './mcp-transport.js';
 import { normalizeOperations } from '../tools/mutate-state.js';
 import { normalizeLinkOps } from '../tools/link-entities.js';
@@ -193,6 +198,14 @@ export interface ApiOptions {
   mcpStateless?: boolean;
   /** Force JSON responses for Streamable HTTP MCP instead of SSE. Default true. */
   mcpEnableJsonResponse?: boolean;
+  /** Host address the HTTP server binds to (e.g. "127.0.0.1" or "0.0.0.0"). Used for fail-closed guards. */
+  bindHost?: string;
+  /** Explicitly allow starting without authentication on a non-loopback bindHost. Default false. */
+  allowUnauthenticated?: boolean;
+  /** Explicit Host header allowlist for DNS rebinding protection (in addition to loopback and publicUrl). */
+  allowedHosts?: string[];
+  /** Explicit CORS allowed origin(s). Defaults to none (no wildcard `*`). */
+  corsOrigin?: string | string[];
 }
 
 /** Build token list from option or env var */
@@ -235,7 +248,8 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   const policy: PolicyHookService = opts.policy ?? ScopeOnlyPolicyService;
   const namespaceAllowlist = parseAllowlist(process.env['ENGRAM_NAMESPACE_ALLOWLIST']);
 
-  // Load `tokens.yaml` (if provided or discovered on disk)
+  // Load `tokens.yaml` (if provided or discovered on disk).
+  // Fail closed on load/parse errors so a broken config never silently disables auth.
   let tokensConfig: TokensFileConfig | undefined = opts.tokensConfig;
   if (!tokensConfig && opts.tokensFile !== false) {
     const filePath = resolveTokensFilePath(defaultCore.config.dataDir, opts.tokensFile);
@@ -248,28 +262,47 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
           oauth_clients: tokensConfig.oauth_clients.length,
         });
       } catch (err) {
-        log.warn('tokens_load_failed', { path: filePath, error: String(err) });
+        log.error('tokens_load_failed', { path: filePath, error: String(err) });
+        throw new Error(
+          `Failed to load tokens config at '${filePath}' (refusing to start unauthenticated): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
       }
     }
   }
 
   const legacyTokens = resolveLegacyTokens(opts.authTokens);
-  if (process.env['ENGRAM_API_TOKEN'] !== undefined && legacyTokens.length === 0 && !tokensConfig) {
-    log.warn('auth_misconfigured', {
-      hint: 'ENGRAM_API_TOKEN is set but no valid token parsed — auth is DISABLED',
+  if (
+    opts.authTokens === undefined
+    && process.env['ENGRAM_API_TOKEN'] !== undefined
+    && legacyTokens.length === 0
+    && !tokensConfig
+  ) {
+    log.error('auth_misconfigured', {
+      hint: 'ENGRAM_API_TOKEN is set but empty/invalid — refusing to start with auth disabled',
     });
+    throw new Error('ENGRAM_API_TOKEN is set but contains no valid tokens (refusing to start unauthenticated)');
   }
+
+  // C-B1: only trust X-Forwarded-For / X-Forwarded-Host when explicitly opted-in
+  const trustProxy = process.env['ENGRAM_TRUST_PROXY'] === '1'
+    || process.env['ENGRAM_TRUST_PROXY'] === 'true';
+
+  const resolvedPublicUrl = opts.publicUrl ?? process.env['ENGRAM_PUBLIC_URL'];
 
   const oauthServer = new OAuth2Server({
     defaultNamespace: defaultCore.config.namespace,
     clients: tokensConfig?.oauth_clients ?? [],
     db: defaultCore.db,
-    publicUrl: opts.publicUrl ?? process.env['ENGRAM_PUBLIC_URL'],
+    publicUrl: resolvedPublicUrl,
     autoApprove: opts.oauthAutoApprove,
     approvalSecret: opts.oauthApprovalSecret,
     dynamicRegistration: opts.oauthDynamicRegistration,
     maxDynamicClients: opts.oauthMaxDynamicClients,
     maxPendingAuth: opts.oauthMaxPendingAuth,
+    bindHost: opts.bindHost,
+    trustProxy,
   });
 
   const resolver = new CallerResolver({
@@ -277,7 +310,19 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     legacyTokens,
     tokensConfig,
     resolveDynamicToken: (tok) => oauthServer.resolveAccessToken(tok),
+    oauthDynamicRegistration: oauthServer.isDynamicRegistrationEnabled,
   });
+
+  const allowUnauthenticated = opts.allowUnauthenticated
+    ?? (process.env['ENGRAM_ALLOW_UNAUTHENTICATED'] === '1'
+      || process.env['ENGRAM_ALLOW_UNAUTHENTICATED'] === 'true');
+
+  if (opts.bindHost && !isLoopbackHost(opts.bindHost) && !resolver.isAuthRequired && !allowUnauthenticated) {
+    throw new Error(
+      `Refusing to bind Engram HTTP server to non-loopback host '${opts.bindHost}' without authentication. `
+      + `Configure tokens.yaml / ENGRAM_API_TOKEN, or pass --allow-unauthenticated / ENGRAM_ALLOW_UNAUTHENTICATED=1 to override.`,
+    );
+  }
 
   const mcpRouter = new StreamableMcpRouter({
     core: defaultCore,
@@ -312,22 +357,84 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     return getScopedCore(requested);
   }
 
-  const corsOrigin = process.env['ENGRAM_CORS_ORIGIN'] ?? '*';
-  app.use('*', cors({
-    origin: corsOrigin,
-    allowHeaders: [
-      'Content-Type',
-      'Authorization',
-      'Mcp-Session-Id',
-      'MCP-Protocol-Version',
-      'Last-Event-ID',
-      'X-Engram-Namespace',
-      'X-Engram-Agent-Id',
-      'X-Engram-Role',
-      'X-Engram-Task-Id',
-    ],
-    exposeHeaders: ['Mcp-Session-Id', 'X-Request-ID'],
-  }));
+  // Parse explicit CORS origins (default: none — never wildcard `*` by default)
+  const rawCors = opts.corsOrigin ?? process.env['ENGRAM_CORS_ORIGIN'];
+  const corsList = Array.isArray(rawCors)
+    ? rawCors.map(s => s.trim()).filter(Boolean)
+    : (typeof rawCors === 'string'
+      ? rawCors.split(',').map(s => s.trim()).filter(Boolean)
+      : []);
+  const allowAllCors = corsList.includes('*');
+  const allowedOrigins = new Set(corsList.filter(o => o !== '*'));
+
+  let publicUrlOrigin: string | null = null;
+  let publicUrlHostname: string | null = null;
+  if (resolvedPublicUrl) {
+    try {
+      const parsedPub = new URL(resolvedPublicUrl);
+      publicUrlOrigin = parsedPub.origin;
+      publicUrlHostname = parsedPub.hostname.toLowerCase();
+    } catch { /* ignore invalid URL */ }
+  }
+
+  // Parse explicit allowed Host headers for DNS rebinding protection
+  const rawAllowedHosts = opts.allowedHosts
+    ?? (process.env['ENGRAM_ALLOWED_HOSTS']
+      ? process.env['ENGRAM_ALLOWED_HOSTS'].split(',').map(s => s.trim()).filter(Boolean)
+      : []);
+  const allowAllHosts = rawAllowedHosts.includes('*');
+  const allowedHosts = new Set<string>(rawAllowedHosts.filter(h => h !== '*').map(h => h.toLowerCase()));
+  if (publicUrlHostname) allowedHosts.add(publicUrlHostname);
+  if (opts.bindHost && opts.bindHost !== '0.0.0.0' && opts.bindHost !== '::') {
+    allowedHosts.add(opts.bindHost.toLowerCase().replace(/^\[|\]$/g, ''));
+  }
+
+  // DNS Rebinding (Host) + Cross-Origin (Origin) protection middleware
+  app.use('*', async (c, next) => {
+    if (!allowAllHosts) {
+      const hostHeader = c.req.header('host');
+      const hostname = extractHostnameFromHostHeader(hostHeader);
+      if (hostname && !isLoopbackHost(hostname) && !allowedHosts.has(hostname)) {
+        log.warn('dns_rebinding_blocked', { host: hostHeader, path: c.req.path });
+        return c.json({ error: 'Forbidden: invalid Host header' }, 403);
+      }
+    }
+
+    const origin = c.req.header('origin');
+    if (origin !== undefined && !allowAllCors) {
+      let reqOrigin: string | null = null;
+      try { reqOrigin = new URL(c.req.url).origin; } catch { /* ignore */ }
+      const isSameOrigin = (reqOrigin !== null && origin === reqOrigin)
+        || (publicUrlOrigin !== null && origin === publicUrlOrigin);
+      if (!isSameOrigin && !allowedOrigins.has(origin)) {
+        log.warn('cross_origin_blocked', { origin, path: c.req.path });
+        return c.json({ error: 'Forbidden: cross-origin request blocked' }, 403);
+      }
+    }
+
+    return next();
+  });
+
+  if (allowAllCors || allowedOrigins.size > 0) {
+    app.use('*', cors({
+      origin: (origin) => {
+        if (allowAllCors) return '*';
+        return allowedOrigins.has(origin) ? origin : '';
+      },
+      allowHeaders: [
+        'Content-Type',
+        'Authorization',
+        'Mcp-Session-Id',
+        'MCP-Protocol-Version',
+        'Last-Event-ID',
+        'X-Engram-Namespace',
+        'X-Engram-Agent-Id',
+        'X-Engram-Role',
+        'X-Engram-Task-Id',
+      ],
+      exposeHeaders: ['Mcp-Session-Id', 'X-Request-ID'],
+    }));
+  }
 
   // Auth & Caller resolution: runs BEFORE rate limit so unauthenticated
   // requests don't consume legit agent rate budget.
@@ -373,10 +480,6 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   // Rate limiting (per token fingerprint or remote address)
   const rlConfig = opts.rateLimit ?? envRateLimit();
   const limiter = rlConfig === false ? null : new RateLimiter(rlConfig);
-
-  // C-B1: only trust X-Forwarded-For when explicitly opted-in
-  const trustProxy = process.env['ENGRAM_TRUST_PROXY'] === '1'
-    || process.env['ENGRAM_TRUST_PROXY'] === 'true';
 
   if (limiter) {
     const conninfoPromise = import('@hono/node-server/conninfo')
@@ -452,47 +555,99 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     });
   });
 
+  async function authorizeReadNamespace(c: any, tool: string, namespace: string): Promise<void> {
+    const caller = c.get('caller') as CallerContext;
+    await authorizeCaller(policy, caller, tool, { namespace });
+  }
+
   // ─── Status ────────────────────────────────────
 
-  app.get('/api/status', (c) => {
+  app.get('/api/status', async (c) => {
     const core = resolveCore(c);
+    await authorizeReadNamespace(c, 'get_status', core.config.namespace);
     return c.json(svc.getStatus(core));
   });
 
   // ─── Namespaces ────────────────────────────────
 
-  app.get('/api/namespaces', (c) => {
-    const list = svc.listNamespaces(defaultCore);
-    return c.json({ namespaces: list, current: defaultCore.config.namespace });
+  app.get('/api/namespaces', async (c) => {
+    const caller = c.get('caller');
+    await authorizeCaller(policy, caller, 'list_namespaces', {});
+    const all = svc.listNamespaces(defaultCore);
+    const visible = all.filter(ns => scopeAllowed(caller.readScopes, ns));
+    const current = scopeAllowed(caller.readScopes, defaultCore.config.namespace)
+      ? defaultCore.config.namespace
+      : (caller.defaultNamespace && scopeAllowed(caller.readScopes, caller.defaultNamespace)
+        ? caller.defaultNamespace
+        : null);
+    return c.json({ namespaces: visible, current });
   });
 
   // ─── Usage (with per-agent breakdown) ──────────
 
-  app.get('/api/usage', (c) => {
+  app.get('/api/usage', async (c) => {
+    const caller = c.get('caller');
     const days = safeInt(c.req.query('days'), 7);
     const sinceMs = Date.now() - days * 86_400_000;
     const nsFilter = c.req.query('namespace') || undefined;
+
+    if (nsFilter) {
+      await authorizeReadNamespace(c, 'get_usage', nsFilter);
+      const byNs = defaultCore.usageLog.byNamespace(sinceMs).filter(r => r.namespace === nsFilter);
+      return c.json({
+        days,
+        totals: defaultCore.usageLog.totals(sinceMs, nsFilter),
+        by_tool: defaultCore.usageLog.byTool(sinceMs, nsFilter),
+        by_agent: defaultCore.usageLog.byAgent(sinceMs, nsFilter),
+        by_namespace: byNs,
+      });
+    }
+
+    await authorizeCaller(policy, caller, 'get_usage', {});
+    if (caller.readScopes.includes('*')) {
+      return c.json({
+        days,
+        totals: defaultCore.usageLog.totals(sinceMs),
+        by_tool: defaultCore.usageLog.byTool(sinceMs),
+        by_agent: defaultCore.usageLog.byAgent(sinceMs),
+        by_namespace: defaultCore.usageLog.byNamespace(sinceMs),
+      });
+    }
+
+    if (caller.readScopes.length === 0) {
+      throw new EngramPolicyError({
+        code: 'SCOPE_DENIED',
+        message: `Agent '${caller.agentId}' has no read scopes (tool: get_usage)`,
+      });
+    }
+
+    const allowedByNs = defaultCore.usageLog
+      .byNamespace(sinceMs)
+      .filter(r => scopeAllowed(caller.readScopes, r.namespace));
+    const allowedNamespaces = allowedByNs.map(r => r.namespace);
     return c.json({
       days,
-      totals: defaultCore.usageLog.totals(sinceMs, nsFilter),
-      by_tool: defaultCore.usageLog.byTool(sinceMs, nsFilter),
-      by_agent: defaultCore.usageLog.byAgent(sinceMs, nsFilter),
-      by_namespace: defaultCore.usageLog.byNamespace(sinceMs),
+      totals: defaultCore.usageLog.totals(sinceMs, allowedNamespaces),
+      by_tool: defaultCore.usageLog.byTool(sinceMs, allowedNamespaces),
+      by_agent: defaultCore.usageLog.byAgent(sinceMs, allowedNamespaces),
+      by_namespace: allowedByNs,
     });
   });
 
   // ─── Nodes ─────────────────────────────────────
 
-  app.get('/api/nodes', (c) => {
+  app.get('/api/nodes', async (c) => {
     const core = resolveCore(c);
+    await authorizeReadNamespace(c, 'list_nodes', core.config.namespace);
     const type = c.req.query('type');
     const limit = safeInt(c.req.query('limit'), 50);
     const nodes = svc.listNodes(core, { type: type || undefined, limit });
     return c.json({ nodes, count: nodes.length, namespace: core.config.namespace });
   });
 
-  app.get('/api/nodes/:id', (c) => {
+  app.get('/api/nodes/:id', async (c) => {
     const core = resolveCore(c);
+    await authorizeReadNamespace(c, 'get_node', core.config.namespace);
     const detail = svc.getNodeDetail(core, c.req.param('id'));
     if (!detail) return c.json({ error: 'Node not found' }, 404);
     return c.json(detail);
@@ -500,8 +655,9 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
 
   // ─── Edges ─────────────────────────────────────
 
-  app.get('/api/edges/:nodeId', (c) => {
+  app.get('/api/edges/:nodeId', async (c) => {
     const core = resolveCore(c);
+    await authorizeReadNamespace(c, 'get_edges', core.config.namespace);
     const result = svc.getEdgesForNode(core, c.req.param('nodeId'));
     if (!result) return c.json({ error: 'Node not found' }, 404);
     return c.json(result);
@@ -509,8 +665,9 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
 
   // ─── Search ────────────────────────────────────
 
-  app.get('/api/search', (c) => {
+  app.get('/api/search', async (c) => {
     const core = resolveCore(c);
+    await authorizeReadNamespace(c, 'search_memory', core.config.namespace);
     const q = c.req.query('q');
     if (!q) return c.json({ error: 'Query parameter "q" is required' }, 400);
     const limit = safeInt(c.req.query('limit'), 20);
@@ -520,8 +677,9 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
 
   // ─── Events ────────────────────────────────────
 
-  app.get('/api/events', (c) => {
+  app.get('/api/events', async (c) => {
     const core = resolveCore(c);
+    await authorizeReadNamespace(c, 'list_events', core.config.namespace);
     const limit = safeInt(c.req.query('limit'), 20);
     const typeParam = c.req.query('type');
     const type = typeParam && VALID_EVENT_TYPES.includes(typeParam as any)
@@ -869,8 +1027,9 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
 
   // ─── Export / Import ───────────────────────────
 
-  app.get('/api/export', (c) => {
+  app.get('/api/export', async (c) => {
     const core = resolveCore(c);
+    await authorizeReadNamespace(c, 'export_namespace', core.config.namespace);
     const includeArchived = c.req.query('archived') !== 'false';
     const includeEvents = c.req.query('events') !== 'false';
     const includeHistory = c.req.query('history') !== 'false';
@@ -887,6 +1046,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   app.post('/api/import',
     bodyLimit({ maxSize: MAX_IMPORT_BYTES, onError: (c) => c.json({ error: 'Bundle too large' }, 413) }),
     async (c) => {
+      const caller = c.get('caller');
       let body: z.infer<typeof importBodySchema>;
       try {
         body = importBodySchema.parse(await c.req.json());
@@ -905,6 +1065,15 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
 
+      const hasRuleNodes = body.bundle.nodes.some(
+        n => Boolean(n && typeof n === 'object' && (n as { type?: unknown }).type === 'rule'),
+      );
+      await authorizeCaller(policy, caller, 'import_bundle', {
+        namespace: targetCore.config.namespace,
+        strategy: body.strategy ?? 'skip',
+        has_rule_nodes: hasRuleNodes,
+      });
+
       try {
         const result = svc.importBundle(targetCore, body.bundle as unknown as svc.ExportBundle, {
           targetNamespace: body.targetNamespace,
@@ -919,8 +1088,9 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
 
   // ─── History ───────────────────────────────────
 
-  app.get('/api/history/:nodeId', (c) => {
+  app.get('/api/history/:nodeId', async (c) => {
     const core = resolveCore(c);
+    await authorizeReadNamespace(c, 'get_history', core.config.namespace);
     const result = svc.getNodeHistory(core, c.req.param('nodeId'));
     if (!result) return c.json({ error: 'Node not found' }, 404);
     return c.json(result);

@@ -47,29 +47,93 @@ function ensureMigrationTable(db: DbAdapter): void {
   `);
 }
 
+function isBusyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = String((err as { code?: unknown } | null)?.code ?? '');
+  return code.startsWith('SQLITE_BUSY')
+    || code.startsWith('SQLITE_LOCKED')
+    || msg.includes('SQLITE_BUSY')
+    || msg.includes('database is locked')
+    || msg.includes('database table is locked');
+}
+
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function syncBackoff(ms: number): void {
+  try {
+    Atomics.wait(SLEEP_BUF, 0, 0, ms);
+  } catch {
+    // Fallback spin only if Atomics.wait is disallowed on main thread
+    const until = Date.now() + ms;
+    while (Date.now() < until) { /* wait */ }
+  }
+}
+
+function withBusyRetry<T>(fn: () => T, maxAttempts = 12): T {
+  let attempt = 0;
+  while (true) {
+    try {
+      return fn();
+    } catch (err) {
+      attempt += 1;
+      if (!isBusyError(err) || attempt >= maxAttempts) {
+        throw err;
+      }
+      const jitter = Math.floor(Math.random() * 25);
+      syncBackoff(Math.min(250, 15 * attempt) + jitter);
+    }
+  }
+}
+
 function runMigrations(db: DbAdapter, migrationFiles: readonly string[]): void {
   const dir = fs.existsSync(MIGRATIONS_DIR)
     ? MIGRATIONS_DIR
     : path.join(__dirname, '..', '..', 'src', 'db', 'migrations');
 
-  ensureMigrationTable(db);
-  const applied = new Set(
-    (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>)
-      .map(r => r.name)
-  );
+  // Fast read-only path: if `_migrations` already records every expected file,
+  // skip taking a write lock altogether (keeps short-lived hook processes fast).
+  try {
+    const hasTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_migrations'")
+      .get();
+    if (hasTable) {
+      const appliedFast = new Set(
+        (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>)
+          .map(r => r.name),
+      );
+      if (migrationFiles.every(f => appliedFast.has(f))) {
+        return;
+      }
+    }
+  } catch {
+    // Fall through to locked migration path
+  }
 
-  const insertMigration = db.prepare('INSERT INTO _migrations (name) VALUES (?)');
+  // Serialized, atomic migration execution: BEGIN IMMEDIATE prevents concurrent
+  // cold-start processes from interleaving DDL (e.g. 008 table rebuild vs 013 ALTER),
+  // and rolls back cleanly if any statement fails mid-migration.
+  const applyAll = db.transaction(() => {
+    ensureMigrationTable(db);
+    const applied = new Set(
+      (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>)
+        .map(r => r.name),
+    );
+    const insertMigration = db.prepare('INSERT INTO _migrations (name) VALUES (?)');
 
-  for (const file of migrationFiles) {
-    if (applied.has(file)) continue;
+    for (const file of migrationFiles) {
+      if (applied.has(file)) continue;
 
-    const filePath = path.join(dir, file);
-    if (fs.existsSync(filePath)) {
+      const filePath = path.join(dir, file);
+      if (!fs.existsSync(filePath)) {
+        throw new Error(`Missing SQLite migration file: ${filePath}`);
+      }
       const sql = fs.readFileSync(filePath, 'utf-8');
       db.exec(sql);
       insertMigration.run(file);
     }
-  }
+  });
+
+  withBusyRetry(() => applyAll.immediate());
 }
 
 /**
@@ -84,15 +148,20 @@ function runMigrations(db: DbAdapter, migrationFiles: readonly string[]): void {
  * them fresh thereafter.
  */
 function ensurePlannerStats(db: DbAdapter): void {
-  const stat1Exists = db
-    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'")
-    .get();
-  if (stat1Exists) {
-    const edgeStats = db.prepare("SELECT 1 FROM sqlite_stat1 WHERE tbl = 'edges'").get();
-    if (edgeStats) return;
+  try {
+    const stat1Exists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'")
+      .get();
+    if (stat1Exists) {
+      const edgeStats = db.prepare("SELECT 1 FROM sqlite_stat1 WHERE tbl = 'edges'").get();
+      if (edgeStats) return;
+    }
+    const { c } = db.prepare('SELECT COUNT(*) AS c FROM edges').get() as { c: number };
+    if (c > 0) db.exec('ANALYZE');
+  } catch (err) {
+    // ANALYZE is purely an optimization; never fail startup on concurrent lock contention.
+    if (!isBusyError(err)) throw err;
   }
-  const { c } = db.prepare('SELECT COUNT(*) AS c FROM edges').get() as { c: number };
-  if (c > 0) db.exec('ANALYZE');
 }
 
 export function initMainDb(config: Config): DatabaseConnection {
@@ -102,10 +171,11 @@ export function initMainDb(config: Config): DatabaseConnection {
 
   const db = openDatabase(dbPath);
 
-  db.pragma('journal_mode = WAL');
+  // busy_timeout MUST be set before journal_mode = WAL so concurrent cold starts wait cleanly.
+  db.pragma('busy_timeout = 10000');
+  withBusyRetry(() => db.pragma('journal_mode = WAL'));
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
   // Read-path tuning. The hot path (get_context on every SessionStart /
   // UserPromptSubmit hook) is short-lived and read-heavy:
   //   cache_size  negative = KiB ceiling; 64 MB comfortably holds the working
@@ -140,9 +210,9 @@ export function initVecDb(config: Config): DatabaseConnection {
 
   const db = openDatabase(dbPath);
 
-  db.pragma('journal_mode = WAL');
+  db.pragma('busy_timeout = 10000');
+  withBusyRetry(() => db.pragma('journal_mode = WAL'));
   db.pragma('synchronous = NORMAL');
-  db.pragma('busy_timeout = 5000');
   // Same read-path tuning as the main DB. Vector KNN scans benefit especially
   // from mmap (no per-page read() syscall). No foreign_keys pragma here —
   // the vec0 virtual table has no FK relationships to enforce.

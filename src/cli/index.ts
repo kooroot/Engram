@@ -550,14 +550,24 @@ export function registerCLICommands(program: Command): void {
     .option('--tokens <path>', 'Path to tokens.yaml for per-agent auth & OAuth clients')
     .option('--public-url <url>', 'Public HTTPS origin advertised in OAuth 2.1 metadata')
     .option('--stateless', 'Force stateless Streamable HTTP MCP mode', false)
+    .option('--allow-unauthenticated', 'Allow binding a non-loopback host without auth (DANGEROUS)', false)
     .action(async (opts) => {
       const { createApp } = await import('../api/index.js');
       const core = createEngramCore(ns() ? { namespace: ns()! } : {});
-      const app = createApp(core, {
-        tokensFile: opts.tokens,
-        publicUrl: opts.publicUrl,
-        mcpStateless: Boolean(opts.stateless),
-      });
+      let app: ReturnType<typeof createApp>;
+      try {
+        app = createApp(core, {
+          tokensFile: opts.tokens,
+          publicUrl: opts.publicUrl,
+          mcpStateless: Boolean(opts.stateless),
+          bindHost: opts.host,
+          allowUnauthenticated: Boolean(opts.allowUnauthenticated),
+        });
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        await core.closeAsync();
+        process.exit(1);
+      }
       const port = parseInt(opts.port, 10);
 
       const logBanner = () => {

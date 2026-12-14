@@ -318,6 +318,7 @@ describe('v2.0.1 Security & Ops Hardening', () => {
 
   it('3. fails closed on /authorize when publicUrl is non-loopback without approvalSecret or autoApprove', async () => {
     expect(isPublicNonLoopbackUrl('https://engram.example.com')).toBe(true);
+    expect(isPublicNonLoopbackUrl('http://0.0.0.0:3333')).toBe(true);
     expect(isPublicNonLoopbackUrl('http://127.0.0.1:3333')).toBe(false);
     expect(isPublicNonLoopbackUrl('http://localhost:3333')).toBe(false);
 
@@ -410,6 +411,7 @@ describe('v2.0.1 Security & Ops Hardening', () => {
     const app = createApp(core, {
       rateLimit: false,
       oauthDynamicRegistration: true,
+      oauthApprovalSecret: 'dcr-op-secret',
       oauthMaxDynamicClients: 2,
       oauthMaxPendingAuth: 2,
     });

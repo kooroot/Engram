@@ -301,16 +301,8 @@ export function resolveEmbeddingProvider(
       });
     case 'none':
     default:
-      if (config.embedding.apiKey) {
-        return new OpenAIEmbeddingProvider({
-          apiKey: config.embedding.apiKey,
-          model: config.embedding.model,
-          dimension: config.embedding.dimension,
-          baseUrl: config.embedding.baseUrl,
-          timeoutMs: config.embedding.openaiTimeoutMs,
-          maxRetries: config.embedding.openaiMaxRetries,
-        });
-      }
+      // Respect explicit 'none' provider even when OPENAI_API_KEY is exported in
+      // the user's shell — never silently transmit memory text to a third party.
       return null;
   }
 }

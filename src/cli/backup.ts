@@ -68,6 +68,10 @@ export interface CreateBackupOptions {
   label?: string;
   keep?: number;
   silent?: boolean;
+  /** Backup IDs that must NEVER be pruned during this call (e.g. the restore target). */
+  protectIds?: ReadonlySet<string>;
+  /** Skip auto-pruning old backups during this call. */
+  skipPrune?: boolean;
 }
 
 export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): BackupEntry {
@@ -111,10 +115,12 @@ export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): 
     console.log(chalk.dim(`  ${targetDir}`));
   }
 
-  const keep = getKeep(opts);
-  const pruned = pruneOldBackups(core, keep);
-  if (pruned > 0 && !opts.silent) {
-    console.log(chalk.dim(`  ${pruned} old backup${pruned === 1 ? '' : 's'} pruned (keeping newest ${keep})`));
+  if (!opts.skipPrune) {
+    const keep = getKeep(opts);
+    const pruned = pruneOldBackups(core, keep, opts.protectIds);
+    if (pruned > 0 && !opts.silent) {
+      console.log(chalk.dim(`  ${pruned} old backup${pruned === 1 ? '' : 's'} pruned (keeping newest ${keep})`));
+    }
   }
 
   return { id: dirName, path: targetDir, meta };
@@ -150,10 +156,10 @@ export function listBackups(core: EngramCore): BackupEntry[] {
   return entries;
 }
 
-function pruneOldBackups(core: EngramCore, keep: number): number {
+function pruneOldBackups(core: EngramCore, keep: number, protectIds?: ReadonlySet<string>): number {
   const all = listBackups(core);
   if (all.length <= keep) return 0;
-  const toDelete = all.slice(keep);
+  const toDelete = all.slice(keep).filter(entry => !protectIds?.has(entry.id));
   for (const entry of toDelete) {
     try { fs.rmSync(entry.path, { recursive: true, force: true }); } catch { /* ignore */ }
   }
