@@ -4,6 +4,7 @@ import { scopeAllowed } from '../policy/index.js';
 import { briefScopes, normalizeReadScopes, resolveScopedNodes } from '../engine/scopes.js';
 import type { Node, Edge, TaskHandoff } from '../types/index.js';
 import { metrics, startTimer, safeNamespaceLabel } from '../metrics.js';
+import { normalizeName } from '../engine/dedup.js';
 import type { EngramCore } from './core.js';
 import { searchNodes, searchNodesInScopes, semanticSearch, semanticSearchInScopes } from './search.js';
 
@@ -12,6 +13,7 @@ import { searchNodes, searchNodesInScopes, semanticSearch, semanticSearchInScope
 export type ContextStrategy = 'graph' | 'semantic' | 'hybrid';
 
 interface ContextOptions {
+  promptCwd?: string;
   topic?: string;
   entities?: string[];
   maxTokens?: number;
@@ -33,6 +35,12 @@ export async function recallContext(core: EngramCore, opts: ContextOptions) {
   metrics.contextRequests.inc({ namespace: safeNamespaceLabel(core.config.namespace), strategy });
   const allNodes = new Map<string, Node>();
   const allEdges = new Map<string, Edge>();
+  const project = opts.promptCwd && !isMultiScope ? core.stateTree.getProjectByCwd(opts.promptCwd) : null;
+  const ids = project ? core.stateTree.projectRecallIds(project.id) : undefined;
+  // A name can be followed by a particle, e.g. "Engram은". An exact FTS
+  // token prefix in the opposite direction would miss that project.
+  if (project && opts.topic && normalizeName(project.name)
+    && normalizeName(opts.topic).includes(normalizeName(project.name))) allNodes.set(project.id, project);
 
   // Always include pinned global rules when reading across scopes including 'global'
   if (isMultiScope && (scopes.includes('global') || scopes.includes('*'))) {
@@ -61,7 +69,7 @@ export async function recallContext(core: EngramCore, opts: ContextOptions) {
   if (opts.topic && (strategy === 'graph' || strategy === 'hybrid')) {
     const keywordMatches = isMultiScope
       ? searchNodesInScopes(core, opts.topic, scopes, 20)
-      : searchNodes(core, opts.topic, 20);
+      : searchNodes(core, opts.topic, 20, ids);
     for (const node of keywordMatches) {
       allNodes.set(node.id, node);
     }
@@ -72,7 +80,7 @@ export async function recallContext(core: EngramCore, opts: ContextOptions) {
     try {
       const vecMatches = isMultiScope
         ? await semanticSearchInScopes(core, opts.topic, scopes, 10)
-        : await semanticSearch(core, opts.topic, 10);
+        : await semanticSearch(core, opts.topic, 10, ids);
       for (const node of vecMatches) {
         allNodes.set(node.id, node);
       }
@@ -81,24 +89,30 @@ export async function recallContext(core: EngramCore, opts: ContextOptions) {
     }
   }
 
+  if (project && ids) {
+    for (const id of allNodes.keys()) if (!ids.includes(id)) allNodes.delete(id);
+    if (allNodes.size) allNodes.set(project.id, project);
+  }
   if (allNodes.size === 0) {
     metrics.contextDuration.observe({ namespace: safeNamespaceLabel(core.config.namespace), strategy }, stopTimer());
     return { text: 'No relevant context found.', nodeIds: [] };
   }
 
-  const { nodes: neighbors, edges } = expandNeighborhood(
-    core.stateTree,
-    [...allNodes.keys()],
-    isMultiScope ? scopes : undefined,
-  );
-  for (const n of neighbors) if (!allNodes.has(n.id)) allNodes.set(n.id, n);
-  for (const e of edges) allEdges.set(e.id, e);
+  if (!project) {
+    const { nodes: neighbors, edges } = expandNeighborhood(
+      core.stateTree,
+      [...allNodes.keys()],
+      isMultiScope ? scopes : undefined,
+    );
+    for (const n of neighbors) if (!allNodes.has(n.id)) allNodes.set(n.id, n);
+    for (const e of edges) allEdges.set(e.id, e);
+  }
 
   const resolvedNodes = isMultiScope ? resolveScopedNodes([...allNodes.values()]) : [...allNodes.values()];
   const out = buildContext(
     resolvedNodes,
     [...allEdges.values()],
-    { maxTokens: opts.maxTokens ?? 2000, maxPerType: CONTEXT_MAX_PER_TYPE },
+    { maxTokens: opts.maxTokens ?? 2000, maxPerType: CONTEXT_MAX_PER_TYPE, projectId: project?.id },
   );
   metrics.contextDuration.observe({ namespace: safeNamespaceLabel(core.config.namespace), strategy }, stopTimer());
   return { text: out, nodeIds: resolvedNodes.map(n => n.id) };

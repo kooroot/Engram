@@ -13,6 +13,8 @@ import { getInstructionStatuses } from './agent-instructions.js';
 
 import { runtime, RUNTIME_REQUIREMENTS } from '../version.js';
 import { openDatabase, getSqliteDriverInfo } from '../db/driver.js';
+import { vectorModelConflict } from '../db/vector-store.js';
+import { LOCAL_MODEL } from '../embeddings/local.js';
 import { verifyJournal } from '../db/event-integrity.js';
 import { managedHookPath } from './hooks.js';
 import { loadTokensFile, resolveTokensFilePath } from '../auth/tokens.js';
@@ -252,7 +254,8 @@ async function checkEmbeddingProvider(): Promise<CheckResult> {
     try {
       const vec = await instance.embed('engram ping');
       if (!Array.isArray(vec) || vec.length === 0) throw new Error('empty embedding returned');
-      return { status: 'ok', label: 'embedding provider', detail: `${provider} (dim=${vec.length})` };
+      const name = provider === 'local' ? 'local ' + LOCAL_MODEL : provider;
+      return { status: 'ok', label: 'embedding provider', detail: `${name} (dim=${vec.length})` };
     } catch (err) {
       return {
         status: 'fail',
@@ -274,7 +277,7 @@ async function checkEmbeddingProvider(): Promise<CheckResult> {
   }
 }
 
-export function checkMemoryHealth({ dataDir, dbFilename, vecDbFilename }: ReturnType<typeof loadConfig>): CheckResult {
+export function checkMemoryHealth({ dataDir, dbFilename, vecDbFilename, embedding }: ReturnType<typeof loadConfig>): CheckResult {
   const mainDb = path.join(dataDir, dbFilename);
   if (!fs.existsSync(mainDb)) {
     return { status: 'ok', label: 'memory health', detail: 'no DB yet (will initialize on first use)' };
@@ -337,6 +340,15 @@ export function checkMemoryHealth({ dataDir, dbFilename, vecDbFilename }: Return
             detail: `${label} migration mismatch (unknown=${unknown.join(',') || 'none'}, pending=${pending.join(',') || 'none'})`,
             fix: 'Use the Engram binary that owns this database schema.',
           };
+        }
+      }
+      if (vec && embedding.provider !== 'none') {
+        const conflict = vectorModelConflict(vec, embedding.provider === 'local' ? LOCAL_MODEL : null);
+        if (conflict) return { status: 'fail', label: 'memory health', detail: conflict };
+        const row = vec.prepare("SELECT sql FROM sqlite_schema WHERE name='vec_embeddings'").get() as { sql: string } | undefined;
+        const width = row?.sql.match(/float\[(\d+)\]/i)?.[1];
+        if (width && Number(width) !== embedding.dimension) {
+          return { status: 'fail', label: 'memory health', detail: `Vector dimension mismatch: index ${width}, provider ${embedding.dimension}` };
         }
       }
     } finally {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import { parseEnv } from 'node:util';
 import { ConfigSchema } from '../config/schema.js';
+import { readEngramEnv } from '../config/load-env-file.js';
 import { fileURLToPath } from 'node:url';
 import * as p from '@clack/prompts';
 import { installHooks, type HostAi } from './hooks.js';
@@ -57,18 +58,6 @@ async function hasCommand(cmd: string): Promise<boolean> {
     child.on('exit', code => resolve(code === 0));
     child.on('error', () => resolve(false));
   });
-}
-
-async function checkUrl(url: string): Promise<boolean> {
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1500);
-    const res = await fetch(url, { signal: ctrl.signal });
-    clearTimeout(timer);
-    return res.ok || res.status < 500;
-  } catch {
-    return false;
-  }
 }
 
 function findEngramEntry(): string {
@@ -166,9 +155,12 @@ export function writeEnvFile(answers: OnboardAnswers): string {
  *   - codex:   codex  mcp add <name> --env K=V -- <cmd> [args...]
  *   - gemini:  gemini mcp add -s user -e K=V <name> <cmd> [args...]   (no `--`, name/cmd are positional)
  */
-function buildMcpAddArgs(client: McpClient, entry: string, answers: OnboardAnswers): string[] {
-  const envPairs = Object.entries(expectedFileEnv(answers));
-  envPairs.push(['ENGRAM_AGENT_ID', client.id]);
+export function buildMcpAddArgs(client: McpClient, entry: string, answers: OnboardAnswers): string[] {
+  // Keep provider configuration in one private file. In particular, never
+  // duplicate a custom embedding command into process arguments or MCP config.
+  const envPairs = Object.entries({
+    ENGRAM_DATA_DIR: answers.dataDir, ENGRAM_NAMESPACE: answers.namespace, ENGRAM_AGENT_ID: client.id,
+  });
   switch (client.id) {
     case 'claude': {
       const args = ['mcp', 'add', 'engram', '--scope', 'user'];
@@ -308,27 +300,27 @@ interface ProviderResult {
   embeddingDimension?: number;
 }
 
-async function pickProvider(env: { hasOpenAIKey: boolean; ollamaReachable: boolean }): Promise<ProviderResult> {
+async function pickProvider(dataDir: string): Promise<ProviderResult> {
+  const env = readEngramEnv(dataDir);
+  const existing = ConfigSchema.shape.embedding.parse({ provider: env.ENGRAM_EMBEDDING_PROVIDER ?? 'local' }).provider;
   while (true) {
     const choice = await p.select<ProviderId>({
-      message: 'Semantic search provider  (skip with "none" — you can change later)',
-      initialValue: 'none',
+      message: 'Semantic search provider',
+      initialValue: existing,
       options: [
+        { value: 'local', label: 'Built-in multilingual search', hint: 'offline, no API key or extra install, indexes all namespaces' },
         { value: 'none', label: 'none', hint: 'graph + FTS only — works without any external service' },
         {
           value: 'ollama',
           label: 'Ollama (local, free)',
-          hint: env.ollamaReachable
-            ? 'detected at http://localhost:11434 ✓'
-            : 'requires `ollama serve` and `ollama pull nomic-embed-text`',
+          hint: 'requires an Ollama server and embedding model',
         },
         {
           value: 'openai',
           label: 'OpenAI API key',
-          hint: env.hasOpenAIKey ? 'OPENAI_API_KEY detected ✓' : 'requires OPENAI_API_KEY env var',
+          hint: 'sends memory text to the API, requires OPENAI_API_KEY',
         },
         { value: 'shell', label: 'custom: shell cmd', hint: 'bring your own embedding command (advanced)' },
-        { value: 'local', label: 'local: hash', hint: 'deterministic; low quality, testing only' },
       ],
     });
     ensureNotCancelled(choice);
@@ -338,7 +330,7 @@ async function pickProvider(env: { hasOpenAIKey: boolean; ollamaReachable: boole
     }
 
     if (choice === 'openai') {
-      if (!env.hasOpenAIKey) {
+      if (!env.OPENAI_API_KEY) {
         p.log.warn('OPENAI_API_KEY is not set in this shell. Set it and re-run, or pick another provider.');
         continue;
       }
@@ -348,19 +340,19 @@ async function pickProvider(env: { hasOpenAIKey: boolean; ollamaReachable: boole
     if (choice === 'ollama') {
       const url = await p.text({
         message: 'Ollama URL',
-        initialValue: 'http://localhost:11434',
+        initialValue: env.OLLAMA_URL ?? 'http://localhost:11434',
         validate: v => { if (!/^https?:\/\//.test(v as string)) return 'Must start with http:// or https://'; },
       });
       ensureNotCancelled(url);
       const model = await p.text({
         message: 'Ollama embedding model  (e.g. nomic-embed-text=768, mxbai-embed-large=1024)',
-        initialValue: 'nomic-embed-text',
+        initialValue: env.OLLAMA_MODEL ?? 'nomic-embed-text',
         validate: v => { if (!(v as string)?.trim()) return 'Model name required'; },
       });
       ensureNotCancelled(model);
       const dim = await p.text({
         message: 'Embedding dimension  (must match the model)',
-        initialValue: '768',
+        initialValue: env.ENGRAM_EMBEDDING_PROVIDER === 'ollama' ? env.ENGRAM_EMBEDDING_DIMENSION ?? '768' : '768',
         validate: v => { if (!/^\d+$/.test(v as string)) return 'Must be a positive integer'; },
       });
       ensureNotCancelled(dim);
@@ -381,7 +373,7 @@ async function pickProvider(env: { hasOpenAIKey: boolean; ollamaReachable: boole
     ensureNotCancelled(cmd);
     const dim = await p.text({
       message: 'Embedding dimension',
-      initialValue: '1536',
+      initialValue: env.ENGRAM_EMBEDDING_PROVIDER === 'shell' ? env.ENGRAM_EMBEDDING_DIMENSION ?? '1536' : '1536',
       validate: v => { if (!/^\d+$/.test(v as string)) return 'Must be a positive integer'; },
     });
     ensureNotCancelled(dim);
@@ -390,6 +382,31 @@ async function pickProvider(env: { hasOpenAIKey: boolean; ollamaReachable: boole
       shellCmd: cmd as string,
       embeddingDimension: Number(dim),
     };
+  }
+}
+
+/** Enable only after the model and index have both been verified. A failed
+ * run leaves the selected provider untouched and can resume in batches. */
+export async function enableLocalSearch(dataDir: string, namespace: string): Promise<number> {
+  if (process.env.ENGRAM_NO_ENV_FILE === '1' ||
+    (process.env.ENGRAM_EMBEDDING_PROVIDER && process.env.ENGRAM_EMBEDDING_PROVIDER !== 'local')) {
+    throw new Error('Unset ENGRAM_NO_ENV_FILE and ENGRAM_EMBEDDING_PROVIDER to use local search from engram.env.');
+  }
+  const { createEngramCore, listNamespaces, reembedNamespace } = await import('../service.js');
+  const core = createEngramCore({ dataDir, namespace, embedding: { provider: 'local' } });
+  try {
+    if (!core.vectorStore.isVecEnabled) {
+      throw new Error(core.vectorStore.modelConflict ?? 'Local search requires sqlite-vec. Run engram doctor.');
+    }
+    await core.embeddingProvider!.embed('engram');
+    let count = 0;
+    for (const name of listNamespaces(core)) {
+      count += (await reembedNamespace(core.forNamespace(name))).embedded;
+    }
+    writeEnvFile({ dataDir, namespace, provider: 'local', installClients: [] });
+    return count;
+  } finally {
+    await core.closeAsync();
   }
 }
 
@@ -403,15 +420,12 @@ export async function runOnboard(): Promise<void> {
       'This wizard configures:',
       '  • Data directory + namespace',
       '  • Semantic search provider (optional, live-tested)',
-      '  • Claude Code MCP registration (optional)',
+      '  • Claude Code, Codex and Gemini MCP registration (optional)',
       '',
       'Takes ~30 seconds. Press Ctrl+C at any point to cancel.',
     ].join('\n'),
     'What this does',
   );
-
-  const hasOpenAIKey = !!process.env['OPENAI_API_KEY'];
-  const ollamaReachable = await checkUrl('http://localhost:11434');
 
   // Detect which MCP-supporting CLIs are installed.
   const detectedClients: McpClient[] = [];
@@ -425,7 +439,7 @@ export async function runOnboard(): Promise<void> {
   if (preExistingVars.length > 0) {
     p.log.warn(
       `Your shell already has these Engram-managed env vars set:\n  ` +
-      preExistingVars.map(k => `${k}=${process.env[k]}`).join('\n  ') +
+      preExistingVars.join('\n  ') +
       `\nPrecedence is shell > file, so these will OVERRIDE whatever you choose below.\n` +
       `If you want a fresh setup to take effect, plan to unset them after onboarding.`,
     );
@@ -445,7 +459,7 @@ export async function runOnboard(): Promise<void> {
   const namespace = await p.text({
     message: 'Namespace (separates memory pools; use "default" unless you know you want multi-tenant)',
     placeholder: 'default',
-    initialValue: process.env.ENGRAM_NAMESPACE ?? 'default',
+    initialValue: readEngramEnv(dataDir).ENGRAM_NAMESPACE ?? 'default',
     validate: value => {
       if (!value || !ConfigSchema.shape.namespace.safeParse(value).success) {
         return 'Use 1–64 letters, numbers, dashes, dots, underscores, or colons';
@@ -457,7 +471,7 @@ export async function runOnboard(): Promise<void> {
   // Loop: pick provider → live-test → on failure offer to re-pick or save anyway
   let providerResult: ProviderResult;
   while (true) {
-    providerResult = await pickProvider({ hasOpenAIKey, ollamaReachable });
+    providerResult = await pickProvider(dataDir);
 
     const tentative: OnboardAnswers = {
       dataDir,
@@ -547,7 +561,21 @@ export async function runOnboard(): Promise<void> {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   p.log.success(`Data directory ready  ${dataDir}`);
 
-  const envPath = writeEnvFile(answers);
+  let envPath: string;
+  if (answers.provider === 'local') {
+    const s = p.spinner();
+    s.start('Indexing all namespaces locally…');
+    try {
+      const count = await enableLocalSearch(dataDir, answers.namespace);
+      s.stop(`Indexed ${count} memories locally.`);
+    } catch (error) {
+      s.stop('Local search setup failed.');
+      throw error;
+    }
+    envPath = path.join(dataDir, 'engram.env');
+  } else {
+    envPath = writeEnvFile(answers);
+  }
   p.log.success(`Env file written      ${envPath}`);
 
   // Post-write conflict check — surface the stale-shell-vars footgun loudly.
@@ -555,7 +583,7 @@ export async function runOnboard(): Promise<void> {
   if (conflicts.length > 0) {
     const lines = [
       `${conflicts.length} env var${conflicts.length === 1 ? '' : 's'} in your shell will override the file:`,
-      ...conflicts.map(c => `  ${c.key}=${c.shellValue}    (file: ${c.fileValue ?? '(unset)'})`),
+      ...conflicts.map(c => `  ${c.key}`),
       '',
       'Run this in your current shell to use the file values:',
       `  unset ${conflicts.map(c => c.key).join(' ')}`,
@@ -644,7 +672,7 @@ export async function runOnboard(): Promise<void> {
           '',
         ]),
       `MCP and hooks use ${envPath}. Set ENGRAM_DATA_DIR in your shell to use it in the CLI.`,
-      'Edit that file to change provider, namespace, or other settings later.',
+      'Edit that file to change the provider. Client data directories and namespaces are set at registration.',
       `(Override at runtime with shell env vars, or set ENGRAM_NO_ENV_FILE=1 to skip auto-load.)`,
       '',
       'Learn more: https://github.com/kooroot/Engram#readme',
@@ -656,11 +684,12 @@ export async function runOnboard(): Promise<void> {
 }
 
 function providerSummary(r: ProviderResult): string {
+  if (r.provider === 'local') return '  (bundled Blink, offline, 256 dimensions)';
   if (r.provider === 'ollama') {
     return `  (${r.ollamaModel} @ ${r.ollamaUrl}, dim=${r.embeddingDimension})`;
   }
   if (r.provider === 'shell') {
-    return `  (cmd: ${r.shellCmd}, dim=${r.embeddingDimension})`;
+    return `  (dim=${r.embeddingDimension})`;
   }
   return '';
 }

@@ -62,9 +62,16 @@ export function registerCLICommands(program: Command): void {
 
   program
     .command('onboard')
-    .description('Interactive setup wizard (data dir, namespace, embedding, Claude Code MCP)')
-    .action(async () => {
-      const { runOnboard } = await import('./onboard.js');
+    .description('Configure the data directory, semantic search, MCP clients and hooks')
+    .option('--local', 'Enable bundled offline search and index existing memories without changing client registrations')
+    .action(async (opts) => {
+      const { runOnboard, enableLocalSearch } = await import('./onboard.js');
+      if (opts.local) {
+        const { dataDir, namespace } = fileConfig();
+        const count = await enableLocalSearch(dataDir, namespace);
+        console.log(`Local search enabled in ${dataDir}. Indexed ${count} memories. Restart existing MCP clients.`);
+        return;
+      }
       await runOnboard();
     });
 
@@ -303,7 +310,10 @@ export function registerCLICommands(program: Command): void {
             ? core.config.namespace : core.stateTree.getProjectByCwd(process.cwd())?.id ?? topic,
           readScopes: [core.config.namespace], maxTokens,
         })
-        : await svc.getContext(core, { topic, entities, maxTokens, strategy: opts.strategy as svc.ContextStrategy });
+        : await svc.getContext(core, {
+          topic, entities, maxTokens, strategy: opts.strategy as svc.ContextStrategy,
+          promptCwd: opts.hookFormat === 'UserPromptSubmit' ? process.cwd() : undefined,
+        });
       if (opts.hookFormat) {
         // Use exact-match against the service sentinel rather than substring,
         // so a legitimate context that happens to mention "No relevant context"
@@ -440,7 +450,7 @@ export function registerCLICommands(program: Command): void {
     .description('Embed nodes into the vector index — backfill nodes missing a vector (e.g. after enabling embeddings), or refresh all with --force')
     .option('-f, --force', 'Re-embed every node, overwriting existing vectors (default: only nodes missing a vector)')
     .option('-a, --all-namespaces', 'Re-embed across every namespace (default: current namespace only)')
-    .option('-b, --batch-size <n>', 'Nodes per embedding API call', '64')
+    .option('-b, --batch-size <n>', 'Nodes per embedding batch (maximum 256)', '64')
     .option('-d, --dry-run', 'Report what would be embedded without calling the provider')
     .action(async (opts) => {
       const reembedOpts = {

@@ -1,5 +1,7 @@
 node_modules/
 dist/
+models/*.sqlite
+models/*.tmp*
 data/
 *.db
 *.db-wal

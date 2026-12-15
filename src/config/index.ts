@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ConfigSchema, type Config } from './schema.js';
 import { readEngramEnv } from './load-env-file.js';
+import { LOCAL_DIMENSION, LOCAL_MODEL } from '../embeddings/local.js';
 
 export type { Config };
 
@@ -39,8 +40,9 @@ export function loadConfig(overrides: ConfigOverrides = {}): Config {
       provider: embeddingProvider,
       // storage-16: Ollama's default nomic-embed-text produces 768-dim vectors,
       // not OpenAI's 1536-dim default.
-      dimension: explicitDimension ?? (embeddingProvider === 'ollama' ? 768 : undefined),
-      model: overrides.embedding?.model,
+      dimension: embeddingProvider === 'local' ? LOCAL_DIMENSION
+        : explicitDimension ?? (embeddingProvider === 'ollama' ? 768 : undefined),
+      model: embeddingProvider === 'local' ? LOCAL_MODEL : overrides.embedding?.model,
       apiKey: overrides.embedding?.apiKey ?? env['OPENAI_API_KEY'],
       baseUrl: overrides.embedding?.baseUrl ?? env['OPENAI_BASE_URL'],
       shellCmd: overrides.embedding?.shellCmd ?? env['ENGRAM_EMBEDDING_CMD'],

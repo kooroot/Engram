@@ -2,6 +2,7 @@ import type { Node, Edge, TaskHandoff } from '../types/index.js';
 import { isPinnedGlobalRule, scopePriority } from './scopes.js';
 
 export interface ContextBuildOptions {
+  projectId?: string;
   maxTokens: number;
   includeProperties: boolean;
   includeEdges: boolean;
@@ -62,6 +63,10 @@ export function buildContext(
     const aPinned = isPinnedGlobalRule(a) ? 1 : 0;
     const bPinned = isPinnedGlobalRule(b) ? 1 : 0;
     if (bPinned !== aPinned) return bPinned - aPinned;
+    if (opts.projectId && a.id !== b.id) {
+      if (a.id === opts.projectId) return -1;
+      if (b.id === opts.projectId) return 1;
+    }
     if (b.confidence !== a.confidence) return b.confidence - a.confidence;
     const spDiff = scopePriority(b.namespace) - scopePriority(a.namespace);
     if (spDiff !== 0) return spDiff;

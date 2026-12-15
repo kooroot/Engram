@@ -1,6 +1,12 @@
 import { resolveScopedNodes } from '../engine/scopes.js';
 import type { Node } from '../types/index.js';
 import type { EngramCore } from './core.js';
+import { LocalEmbeddingProvider } from '../embeddings/local.js';
+
+/** Calibrated for the bundled model. Explicit MCP thresholds still win. */
+export function minimumSimilarity(core: EngramCore): number {
+  return core.embeddingProvider instanceof LocalEmbeddingProvider ? 0.3 : 0.5;
+}
 
 // ─── Search ──────────────────────────────────────────────
 
@@ -12,13 +18,14 @@ export function searchNodes(
   core: EngramCore,
   query: string,
   limit: number = 20,
+  ids?: readonly string[],
 ): Node[] {
   const sanitized = sanitizeFtsQuery(query);
   if (!sanitized) return [];
   try {
-    return core.stateTree.searchFts(sanitized, limit);
+    return core.stateTree.searchFts(sanitized, limit, ids);
   } catch {
-    return fallbackSearch(core, query, limit);
+    return fallbackSearch(core, query, limit, ids);
   }
 }
 
@@ -51,11 +58,12 @@ export function sanitizeFtsQuery(input: string): string {
   return out.join(' OR ');
 }
 
-function fallbackSearch(core: EngramCore, query: string, limit: number): Node[] {
+function fallbackSearch(core: EngramCore, query: string, limit: number, ids?: readonly string[]): Node[] {
   const keywords = query.toLowerCase().split(/\s+/);
   const allActive = core.stateTree.searchAllNodes(500);
   const results: Node[] = [];
   for (const node of allActive) {
+    if (ids && !ids.includes(node.id)) continue;
     const hay = [
       node.name,
       node.type,
@@ -75,6 +83,7 @@ export async function semanticSearch(
   core: EngramCore,
   query: string,
   limit: number = 5,
+  sourceIds?: readonly string[],
 ): Promise<Node[]> {
   if (!core.embeddingProvider || !core.vectorStore.isVecEnabled) return [];
 
@@ -83,10 +92,12 @@ export async function semanticSearch(
     embedding,
     limit,
     sourceType: 'node',
+    sourceIds,
   });
 
   const nodes: Node[] = [];
   for (const r of vecResults) {
+    if (core.embeddingProvider instanceof LocalEmbeddingProvider && 1 - r.distance < minimumSimilarity(core)) continue;
     const node = core.stateTree.getNode(r.source_id);
     if (node && !node.archived) nodes.push(node);
   }
@@ -133,6 +144,7 @@ export async function semanticSearchInScopes(
   });
   const nodes: Node[] = [];
   for (const r of vecResults) {
+    if (core.embeddingProvider instanceof LocalEmbeddingProvider && 1 - r.distance < minimumSimilarity(core)) continue;
     const node = core.stateTree.getNodeInScopes(r.source_id, scopes);
     if (node && !node.archived) nodes.push(node);
   }

@@ -255,7 +255,7 @@ describe('request scope is independent of read permission', () => {
 
   it('filters stale vectors for a read-only search without modifying either store', async () => {
     await core.closeAsync();
-    core = createEngramCore({ dataDir: dir, embedding: { provider: 'local', dimension: 1536 } }, { disableAutoEmbed: true });
+    core = createEngramCore({ dataDir: dir, embedding: { provider: 'local' } }, { disableAutoEmbed: true });
     expect(core.vectorStore.isVecEnabled).toBe(true);
     const view = core.forNamespace('project:hub');
     const id = view.stateTree.getNodesByType('decision', 1)[0]!.id;
@@ -278,7 +278,7 @@ describe('request scope is independent of read permission', () => {
   it('distinguishes incompatible embedding dimensions from a missing extension', async () => {
     expect(core.vectorStore.isVecEnabled).toBe(true);
     await core.closeAsync();
-    core = createEngramCore({ dataDir: dir, embedding: { provider: 'local', dimension: 32 } });
+    core = createEngramCore({ dataDir: dir, embedding: { provider: 'ollama', dimension: 32 } });
     const result = JSON.parse(await remote({})('search_memory', { query: 'test' }));
     expect(result.message).toMatch(/dimension/i);
     expect(result.message).toContain('1536');

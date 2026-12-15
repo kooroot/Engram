@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.3.0] - 2026-12-15
+
+### Added
+
+- The npm package includes Blink multilingual int8 for offline semantic search. It reads token vectors from a packaged SQLite file and adds no runtime dependencies. The `local` provider replaces the old deterministic test hash.
+- Fresh onboarding preselects local search. `engram onboard --local` enables it for the chosen data directory and indexes existing memories. Unconfigured usage and explicit `none` remain graph-only.
+- The prompt hook uses the current directory's project when available. It searches only that project's active links and recognizes the project name inside natural-language prompts.
+
+### Changed
+
+- MCP registrations use the shared file for model settings. Existing client environment overrides still take precedence. Remove stale per-client provider overrides and reconnect when upgrading.
+- Empty vector indexes can switch to the bundled model. Populated external or unknown indexes are protected from mixing with Blink. Back up first and select a fresh vector filename to switch models.
+- Backfill and import process embeddings in bounded batches. They refresh stale vectors, discard late responses after edits or deletion, and invalidate cached contexts when vectors change.
+
 ## [3.2.0] - 2026-12-15
 
 ### Upgrade

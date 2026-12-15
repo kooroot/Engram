@@ -27,13 +27,17 @@
 
 ```bash
 bun run typecheck          # tsc -p tsconfig.typecheck.json --noEmit (src/ + tests/)
-bun run build              # tsc + copy SQL migrations before CLI tests
+bun run build              # prepare/verify bundled model, tsc and copy SQL migrations before CLI tests
 bun run test               # bun test (unit and integration)
 bun run test:node          # Vitest + node:sqlite
 bun run bench              # run scripts/bench-perf.ts hot-path benchmarks
 bun dist/index.js doctor --remote   # verify driver, DB integrity, tokens.yaml, OAuth 2.1, /mcp
 bun dist/index.js serve             # launch Streamable HTTP /mcp + REST server
 ```
+
+## Local semantic model
+
+`scripts/prepare-local-model.mjs` verifies the two upstream SHA-256 digests and builds the read-only token index in `models/`. It verifies all 250,000 token/vector pairs before packaging. Published clients do no model fetching. Keep input tokenization, the index identity and the model notice in sync when changing the weights. Use a fresh vector file for a different embedding space.
 
 ## Critical Invariants (DO NOT BREAK)
 

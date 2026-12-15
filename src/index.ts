@@ -4,8 +4,6 @@ import { Command } from 'commander';
 import { ENGRAM_VERSION } from './version.js';
 import { autoLoadEngramEnv } from './config/load-env-file.js';
 
-autoLoadEngramEnv();
-
 const program = new Command('engram')
   .version(ENGRAM_VERSION)
   .description('AI-native persistent memory system');
@@ -45,8 +43,14 @@ function handleFatal(err: unknown): never {
 const isMcpMode = !process.stdin.isTTY && process.argv.length <= 2;
 
 if (isMcpMode) {
+  autoLoadEngramEnv();
   startMcpServer().catch(handleFatal);
 } else {
+  // The wizard may configure a different directory. Loading the old file into
+  // process.env here would override the user's choice with the previous values.
+  program.hook('preAction', (_, command) => {
+    if (command.name() !== 'onboard') autoLoadEngramEnv();
+  });
   const { registerCLICommands } = await import('./cli/index.js');
   registerCLICommands(program);
 

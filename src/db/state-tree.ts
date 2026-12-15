@@ -1,4 +1,5 @@
 import { scopeWhere } from './scopes.js';
+import path from 'node:path';
 import type { DbAdapter, DbStatement } from './driver.js';
 import { ulid } from 'ulid';
 import type {
@@ -270,16 +271,17 @@ export class StateTree {
    * Query syntax supports FTS5 operators: `AND`, `OR`, `NOT`, phrase `"..."`, prefix `foo*`.
    * Plain words are treated as AND by default.
    */
-  searchFts(query: string, limit: number = 50): Node[] {
+  searchFts(query: string, limit: number = 50, ids?: readonly string[]): Node[] {
     // FTS5 tokenizes and matches across all indexed columns
     const rows = this.db.prepare(`
       SELECT n.* FROM nodes_fts f
       INNER JOIN nodes n ON n.id = f.id
       WHERE f.nodes_fts MATCH ? AND f.namespace = ?
         AND n.archived = 0
+        ${ids ? 'AND n.id IN (SELECT value FROM json_each(?))' : ''}
       ORDER BY rank
       LIMIT ?
-    `).all(query, this.namespace, limit) as NodeRow[];
+    `).all(query, this.namespace, ...(ids ? [JSON.stringify(ids)] : []), limit) as NodeRow[];
     return rows.map(nodeFromRow);
   }
 
@@ -387,14 +389,33 @@ export class StateTree {
     return resolveScopedNodes(nodes)[0] ?? null;
   }
 
-  /** Resolve the working directory before its basename, which may not be unique. */
+  /** Match whole directories, preferring a nested project over its parent. */
   getProjectByCwd(cwd: string): Node | null {
+    const directories = [cwd];
+    for (let dir = cwd; path.dirname(dir) !== dir;) {
+      dir = path.dirname(dir);
+      directories.push(dir);
+    }
     const row = this.db.prepare(`
       SELECT * FROM nodes WHERE namespace = ? AND type = 'project' AND archived = 0
-        AND json_valid(properties) AND json_extract(properties, '$.cwd') = ?
-      ORDER BY updated_at DESC, id DESC LIMIT 1
-    `).get(this.namespace, cwd) as NodeRow | undefined;
+        AND json_valid(properties) AND json_extract(properties, '$.cwd') IN (SELECT value FROM json_each(?))
+      ORDER BY length(json_extract(properties, '$.cwd')) DESC, updated_at DESC, id DESC LIMIT 1
+    `).get(this.namespace, JSON.stringify(directories)) as NodeRow | undefined;
     return row ? nodeFromRow(row) : null;
+  }
+
+  /** Automatic prompt recall is confined to the folder's own project and
+   * live, directly linked memories. Filter before applying the search limits. */
+  projectRecallIds(projectId: string): string[] {
+    const rows = this.db.prepare(`
+      SELECT id FROM nodes WHERE namespace = ? AND archived = 0 AND type != 'project'
+        AND id IN (
+          SELECT source_id FROM edges WHERE namespace = ? AND target_id = ? AND archived = 0
+          UNION ALL
+          SELECT target_id FROM edges WHERE namespace = ? AND source_id = ? AND archived = 0
+        )
+    `).all(this.namespace, this.namespace, projectId, this.namespace, projectId) as { id: string }[];
+    return [projectId, ...rows.map(r => r.id)];
   }
 
   /** Limit each related type after joining live nodes. A large number of facts

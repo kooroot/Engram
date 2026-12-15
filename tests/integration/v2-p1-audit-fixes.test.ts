@@ -158,7 +158,7 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
 
   it('P1-3 (storage-05/06/08): removes vectors on delete/archive/merge, avoids small-namespace KNN starvation, and handles punctuation/operators in FTS5', async () => {
     const core = createEngramCore(
-      { dataDir: tmpDir, namespace: 'ns-small', embedding: { provider: 'local', dimension: 32 } },
+      { dataDir: tmpDir, namespace: 'ns-small', embedding: { provider: 'none', dimension: 32 } },
       { disableAutoEmbed: true },
     );
     try {
@@ -282,7 +282,7 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
 
   it('P1-5 (periphery-08/09): reset clears handoffs, idempotency, and vec_embeddings; restore blocks while another live Engram process holds DB open', async () => {
     const core = createEngramCore(
-      { dataDir: tmpDir, namespace: 'proj:reset', embedding: { provider: 'local', dimension: 16 } },
+      { dataDir: tmpDir, namespace: 'proj:reset', embedding: { provider: 'none', dimension: 16 } },
       { disableAutoEmbed: true },
     );
 

@@ -1,18 +1,20 @@
-# Engram — Project Status Report (`v3.2.0`)
+# Engram — Project Status Report (`v3.3.0`)
 
 **Date:** 2026-12-15
-**Release** `@kooroot/engram@3.2.0` · [Changelog](../CHANGELOG.md) · [Upgrade instructions](../README.md#upgrading)
+**Release** `@kooroot/engram@3.3.0` · [Changelog](../CHANGELOG.md) · [Upgrade instructions](../README.md#upgrading)
 **Repo:** https://github.com/kooroot/Engram
 
 ---
 
 ## Executive Summary
 
-Engram v3.2 scopes reads to the selected namespace, supports version-checked edits and includes project decisions in agent briefs. The CLI streams JSON exports, validates imports in temporary SQLite storage and checks event metadata and journal truncation per namespace.
+Engram v3.3 bundles an offline multilingual search model with no additional runtime packages. Fresh onboarding preselects local search, and `engram onboard --local` indexes an existing data directory. Project-aware prompt hooks limit automatic recall to active project links when a working directory is known.
+
+Engram scopes reads to the selected namespace, supports version-checked edits and includes project decisions in agent briefs. The CLI streams JSON exports, validates imports in temporary SQLite storage and checks event metadata and journal truncation per namespace.
 
 ---
 
-## Architecture Overview (v3.2)
+## Architecture Overview (v3.3)
 
 ```
 ┌──────────────────────────────┐  stdio   ┌───────────────────────────────────────┐
@@ -45,7 +47,7 @@ Engram v3.2 scopes reads to the selected namespace, supports version-checked edi
 
 ---
 
-## Codebase Inventory (`v3.2.0`)
+## Codebase Inventory (`v3.3.0`)
 
 | Dimension | Value |
 | :--- | :--- |

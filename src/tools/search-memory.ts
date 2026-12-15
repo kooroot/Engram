@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { EngramCore } from '../service.js';
+import { minimumSimilarity } from '../service/search.js';
 import { authorizeCaller } from '../policy/index.js';
 import {
   formatToolError,
@@ -12,7 +13,7 @@ const searchMemoryInputSchema = {
   query: z.string().max(1000).describe('Natural language search query'),
   source_type: z.enum(['node', 'event', 'edge_context', 'all']).default('all'),
   limit: z.number().min(1).max(20).default(5),
-  min_similarity: z.number().min(0).max(1).default(0.5),
+  min_similarity: z.number().min(0).max(1).optional().describe('Default 0.3 for built-in local, 0.5 for other providers'),
   include_text: z.boolean().default(true)
     .describe('Include embedded text in each result; set false to save tokens'),
   max_text_chars: z.number().min(50).max(2000).default(240)
@@ -53,7 +54,7 @@ async function runSearch(
     query: string;
     source_type: 'node' | 'event' | 'edge_context' | 'all';
     limit: number;
-    min_similarity: number;
+    min_similarity?: number;
     include_text: boolean;
     max_text_chars: number;
   },
@@ -66,7 +67,7 @@ async function runSearch(
         type: 'text' as const,
         text: JSON.stringify({
           results: [],
-          message: 'Embedding provider not configured. Set ENGRAM_EMBEDDING_PROVIDER and its provider-specific settings.',
+          message: 'Embedding provider not configured. Run engram onboard --local for bundled offline search or set ENGRAM_EMBEDDING_PROVIDER.',
         }),
       }],
     };
@@ -75,9 +76,9 @@ async function runSearch(
   if (!vectorStore.isVecEnabled) {
     const stored = vectorStore.tableDimension();
     const configured = embeddingProvider.dimension;
-    const message = stored !== null && stored !== configured
+    const message = vectorStore.modelConflict ?? (stored !== null && stored !== configured
       ? `Vector dimension mismatch: index has ${stored}, provider uses ${configured}. Select a matching model or rebuild the shared vector index.`
-      : 'sqlite-vec extension not available. Vector search is disabled.';
+      : 'sqlite-vec extension not available. Vector search is disabled.');
     return {
       content: [{
         type: 'text' as const,
@@ -123,7 +124,7 @@ async function runSearch(
       }
       return shaped as { similarity: number };
     })
-    .filter(r => r.similarity >= input.min_similarity)
+    .filter(r => r.similarity >= (input.min_similarity ?? minimumSimilarity(core)))
     .slice(0, input.limit);
 
   return {

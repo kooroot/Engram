@@ -149,31 +149,31 @@ describe('VectorStore - With sqlite-vec', () => {
 
 describe('LocalEmbeddingProvider', () => {
   it('should generate deterministic embeddings', async () => {
-    const provider = new LocalEmbeddingProvider(DIM);
+    const provider = new LocalEmbeddingProvider();
     const vec1 = await provider.embed('hello world');
     const vec2 = await provider.embed('hello world');
     expect(vec1).toEqual(vec2);
-    expect(vec1.length).toBe(DIM);
+    expect(vec1.length).toBe(256);
   });
 
   it('should generate unit vectors', async () => {
-    const provider = new LocalEmbeddingProvider(DIM);
+    const provider = new LocalEmbeddingProvider();
     const vec = await provider.embed('test text');
     const magnitude = Math.sqrt(vec.reduce((sum, v) => sum + v * v, 0));
     expect(magnitude).toBeCloseTo(1.0, 5);
   });
 
   it('should generate different vectors for different text', async () => {
-    const provider = new LocalEmbeddingProvider(DIM);
+    const provider = new LocalEmbeddingProvider();
     const vec1 = await provider.embed('hello');
     const vec2 = await provider.embed('world');
     expect(vec1).not.toEqual(vec2);
   });
 
   it('should embed batch', async () => {
-    const provider = new LocalEmbeddingProvider(DIM);
+    const provider = new LocalEmbeddingProvider();
     const results = await provider.embedBatch(['a', 'b', 'c']);
     expect(results).toHaveLength(3);
-    for (const vec of results) expect(vec.length).toBe(DIM);
+    for (const vec of results) expect(vec.length).toBe(256);
   });
 });

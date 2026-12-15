@@ -33,6 +33,7 @@ Agent needs context about Alice across global + project scopes
 |---------|---------------------|-----------|
 | Update a fact | Rewrite / summarize entire doc | `UPDATE nodes SET … WHERE id = ?` (atomic `BEGIN IMMEDIATE`) |
 | Recall an entity | Embed + search + pray | Indexed graph lookup + batched BFS + FTS5 + `sqlite-vec` |
+| Multilingual semantic search | Separate model server or API account | Bundled 256-dimensional Blink model, offline inference on the CPU |
 | Multi-agent memory | Isolated per-tool siloes | Shared `global` + `project:*` + `team:*` scopes with `CallerContext` attribution |
 | Cloud connectors | Local stdio only | Streamable HTTP `/mcp` + OAuth 2.1 (PKCE `S256`, rotating refresh, `/revoke`) + `tokens.yaml` |
 | Native SQLite builds | `better-sqlite3` ABI breakage | Zero-native-compile `node:sqlite` on Node + `bun:sqlite` on Bun |
@@ -62,6 +63,20 @@ Since 3.0, Engram defaults to `~/.engram` regardless of the working directory. I
 3. Re-run `engram onboard` to refresh managed hooks with the chosen data directory, namespace and agent ID. Check `engram maintenance --dry-run` before enabling regular maintenance.
 4. To roll back, stop every writer, run `engram backups` and restore the supported pre-upgrade snapshot with `engram restore <id>`. The new recovery commands work even when the live schema is newer than the running binary. Normal access and restoration of an unsupported snapshot remain blocked.
 
+### 3.3.0
+
+The `local` provider now runs a real multilingual model. Existing configurations that specify `none` stay off on upgrade. To enable local search in an existing data directory, stop its writers, back up both databases and run:
+
+```bash
+engram onboard --local
+engram doctor
+engram status
+```
+
+This command updates the selected directory's `engram.env` and indexes active memories across its namespaces in batches. It preserves unrelated file settings and leaves MCP registrations alone. If an older client registration sets `ENGRAM_EMBEDDING_PROVIDER` or a custom model command, remove that per-client override to use the shared provider. Reconnect MCP clients after changing models. Fresh registrations store only the data directory, namespace and agent ID.
+
+The built-in model can take over an empty vector index. Engram refuses to mix populated indexes from external models or the old test hash provider, even at a matching width. To switch, back up the directory, stop writers, set a fresh `ENGRAM_VEC_DB_FILENAME` in `engram.env` and run `engram onboard --local`. Keep the original index and configuration together for rollback.
+
 ## Quick Start
 
 ### Install (recommended)
@@ -79,6 +94,14 @@ engram doctor --remote              # also verify Remote MCP, tokens.yaml, OAuth
 
 The SQLite build must support FTS5. Run `engram doctor` to check the runtime and database features.
 
+### Offline semantic search
+
+Accept **Built-in multilingual search** in a fresh `engram onboard` setup. The npm package includes [Blink multilingual int8](https://huggingface.co/minishlab/blink-multilingual-64M-int8) and its vocabulary in a read-only SQLite file. The package download is about 49 MB and the model occupies about 75 MB on disk. Only the required token rows are read during inference. Local embedding works without a separate installation, service, GPU, API key or runtime model download. The [model notice](models/NOTICE.md) identifies the source and license.
+
+The wizard indexes existing active nodes, and subsequent writes update their embeddings. Try `engram context "recover a forgotten password" --strategy semantic` with a memory about password resets. `search_memory` defaults to cosine similarity 0.3 locally and 0.5 with other providers. In a recognized project directory the automatic prompt hook limits search to the project and its directly linked memories. Explicit MCP searches still use the selected namespace and authorized scopes.
+
+Choose `none` for graph and keyword search alone. The library and CLI keep this setting by default until configured. Local embedding keeps memory text on the machine. Session autosave has its own provider and settings.
+
 Engram uses `~/.engram` from every working directory. To use a project-local database, set `ENGRAM_DATA_DIR` to its absolute directory before starting the CLI or MCP server. Existing files are never moved automatically.
 
 Library users should register tools with `registerEngramTools(server, context)`. The positional `registerAllTools` entry point has been removed. Use `stateTree.getNodeByName(name, type)` for typed lookups. Use `idempotencyStore.run` with a synchronous SQLite callback returning a non-null JSON result. Standalone replay-record writes are no longer exposed. An outstanding key recorded with an earlier request hash can return a conflict after upgrading. Verify the original operation before issuing a new key.
@@ -93,6 +116,8 @@ bun run build
 bun link
 engram onboard
 ```
+
+The first source build fetches pinned model files and checks their SHA-256 digests. For an offline source build, place the upstream `model.safetensors` and `tokenizer.json` files from the [pinned revision](models/NOTICE.md) in one folder and run `node scripts/prepare-local-model.mjs /path/to/folder` before building. Published packages already include the prepared index.
 
 ### One memory, every AI CLI
 
@@ -226,7 +251,8 @@ Both the CLI and library read `<dataDir>/engram.env`. Explicit options take prec
 | `ENGRAM_DATA_DIR` | `~/.engram` | SQLite data directory. Newly created directories use `0700` on POSIX |
 | `ENGRAM_NAMESPACE` | `default` | Default namespace (`default`, `global`, `project:foo`, `team:bar`) |
 | `ENGRAM_NAMESPACE_ALLOWLIST` | *(unset)* | Exact additional HTTP namespaces. When set, REST and MCP grants are limited to these names and the server default. Wildcard read requests must be replaced with an explicit list |
-| `ENGRAM_EMBEDDING_PROVIDER` | `none` | `none`, `openai`, `ollama` (default 768-dim), `local`, or `shell` (`none` disables embedding requests) |
+| `ENGRAM_EMBEDDING_PROVIDER` | `none` | `local` (bundled, fixed 256 dimensions, preselected in new setups), `openai`, `ollama` (default 768 dimensions), `shell` or `none` |
+| `ENGRAM_VEC_DB_FILENAME` | `engram-vec.db` | Vector index filename in the data directory. Use a separate index when switching models. |
 | `ENGRAM_TOKENS_FILE` | `<dataDir>/tokens.yaml` or `~/.engram/tokens.yaml` | Per-agent Bearer tokens & OAuth clients (fails closed on parse error) |
 | `ENGRAM_API_TOKEN` | — | Wildcard Bearer token(s), comma-separated |
 | `ENGRAM_PUBLIC_URL` | — | Public HTTPS origin for OAuth 2.1 metadata & Host allowlist |
@@ -253,7 +279,7 @@ Both the CLI and library read `<dataDir>/engram.env`. Explicit options take prec
 ```bash
 bun install --frozen-lockfile # Install locked dependencies
 bun run typecheck           # Strict tsc across src/, tests/ and scripts/
-bun run build               # Compile dist/ + copy SQL migrations
+bun run build               # Prepare/verify the local model, compile dist/ and copy SQL
 bun run test                # Run all tests on Bun (bun:sqlite)
 bun run test:node           # Run all tests on Node.js (node:sqlite via Vitest)
 bun run bench               # Run scripts/bench-perf.ts hot-path benchmarks

@@ -157,7 +157,7 @@ describe('durable memory', () => {
 
 describe('vector consistency', () => {
   it('discards late responses for deleted and superseded nodes', async () => {
-    const p = new LocalEmbeddingProvider(64);
+    const p = new LocalEmbeddingProvider();
     const c = open('async', p);
     expect(c.vectorStore.isVecEnabled).toBe(true);
     let release!: () => void;
@@ -179,7 +179,7 @@ describe('vector consistency', () => {
   });
 
   it('leaves an existing vector intact if the new vector is invalid', async () => {
-    const p = new LocalEmbeddingProvider(64);
+    const p = new LocalEmbeddingProvider();
     const c = open('replace', p);
     expect(c.vectorStore.isVecEnabled).toBe(true);
     const id = create(c, 'old');
@@ -193,7 +193,7 @@ describe('vector consistency', () => {
   it('refreshes newly imported and overwritten vectors and removes archived entries', async () => {
     const c = open('source');
     const id = create(c, 'first');
-    const target = open('target', new LocalEmbeddingProvider(64));
+    const target = open('target', new LocalEmbeddingProvider());
     expect(target.vectorStore.isVecEnabled).toBe(true);
     const bundle = exportNamespace(c);
     const apply = async () => {

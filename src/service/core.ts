@@ -11,9 +11,10 @@ import { IdempotencyStore } from '../db/idempotency.js';
 import { HandoffStore } from '../db/handoffs.js';
 import { EngineCache } from '../engine/cache.js';
 import type { EmbeddingProvider } from '../embeddings/index.js';
+import { LocalEmbeddingProvider, LOCAL_MODEL } from '../embeddings/local.js';
 import { metrics, safeNamespaceLabel } from '../metrics.js';
 import { log } from '../logger.js';
-import { buildNodeEmbedText, resolveEmbeddingProvider } from './embeddings.js';
+import { buildNodeEmbedText, embedNodeBatch, resolveEmbeddingProvider } from './embeddings.js';
 
 /**
  * Checkpoint + truncate the WAL so the `-wal` sidecar doesn't accumulate across
@@ -94,14 +95,16 @@ function buildCore(
   const stateTree = new StateTree(mainDb.db, eventLog, ns, config.maintenance.historyKeepVersions);
   const embeddingProvider = resolveEmbeddingProvider(config, options.embeddingProvider);
 
-  // BUG-A fix: Pass dimension from provider or config
+  // No provider means no ownership request. An unmarked index belongs to a
+  // custom/external provider. Built-in weights always have an explicit ID.
+  const model = embeddingProvider instanceof LocalEmbeddingProvider
+    ? LOCAL_MODEL : embeddingProvider ? null : undefined;
   const dim = embeddingProvider?.dimension ?? config.embedding.dimension;
-  const vectorStore = new VectorStore(vecDb.db, dim, ns);
-  const dataVersionStmt = mainDb.db.prepare('PRAGMA data_version');
-  const cache = new EngineCache(config.cache, () => {
-    const row = dataVersionStmt.get() as Record<string, unknown> | undefined;
-    return Number(row?.['data_version'] ?? 0);
-  });
+  const vectorStore = new VectorStore(vecDb.db, dim, ns, model);
+  const versions = [mainDb, vecDb].map(({ db }) => db.prepare('PRAGMA data_version'));
+  // A backfill can change the result of a semantic read without touching the graph.
+  const cache = new EngineCache(config.cache, () => versions.reduce((sum, stmt) =>
+    sum + (stmt.get() as { data_version: number }).data_version, 0));
   const usageLog = new UsageLog(mainDb.db);
   const idempotencyStore = new IdempotencyStore(mainDb.db);
   const handoffStore = new HandoffStore(mainDb.db);
@@ -112,11 +115,12 @@ function buildCore(
     const require = createRequire(import.meta.url);
     const sqliteVec = require('sqlite-vec') as { load: (db: any) => void };
     vecLoaded = vectorStore.enableVec(sqliteVec.load);
+    if (vectorStore.modelConflict) log.error('vector_model_mismatch', { message: vectorStore.modelConflict });
   } catch {
     // sqlite-vec not available — vector search disabled, graph queries still work
   }
   const storedVectorDimension = vectorStore.tableDimension();
-  if (vecLoaded && storedVectorDimension !== null && storedVectorDimension !== dim) {
+  if (vecLoaded && embeddingProvider && storedVectorDimension !== null && storedVectorDimension !== dim) {
     vectorStore.disableVec();
     vecLoaded = false;
     log.error('vector_dimension_mismatch', {
@@ -151,42 +155,32 @@ function buildCore(
     if (!embeddingProvider || !targetVectorStore.isVecEnabled || options.disableAutoEmbed) {
       return;
     }
+    const target = { stateTree: targetStateTree, vectorStore: targetVectorStore, vecDb };
     targetStateTree.onMutate(async (nodeIds) => {
-      // M6: batch embedding requests — one API call per mutation instead of N
-      // M7: skip archived/deleted nodes to avoid wasted API calls
-      const pending: Array<{ nodeId: string; text: string }> = [];
-      for (const nodeId of nodeIds) {
-        const node = targetStateTree.getNode(nodeId);
-        if (!node || node.archived) continue;
-        const text = buildNodeEmbedText(node);
-        // Skip re-embedding when the embed-input is byte-identical to the live
-        // stored vector's text.
-        if (targetVectorStore.getStoredEmbedText('node', nodeId) === text) continue;
-        pending.push({ nodeId, text });
-      }
-      if (pending.length === 0) return;
-
-      try {
-        const embeddings = await embeddingProvider.embedBatch(pending.map(p => p.text));
-        for (let i = 0; i < pending.length; i++) {
-          const p = pending[i];
-          const live = targetStateTree.getNode(p.nodeId);
-          if (!live || live.archived || buildNodeEmbedText(live) !== p.text) continue;
-          targetVectorStore.replaceBySource({
-            source_type: 'node',
-            source_id: p.nodeId,
-            text: p.text,
-            embedding: embeddings[i]!,
-          });
-          metrics.embeddings.inc({ namespace: safeNamespaceLabel(targetNs) });
+      // A large import can notify the entire graph in one call. Bound text
+      // and vector memory just as we do during an explicit backfill.
+      const batchSize = 64;
+      for (let start = 0; start < nodeIds.length; start += batchSize) {
+        const items = [];
+        for (const id of nodeIds.slice(start, start + batchSize)) {
+          const node = targetStateTree.getNode(id);
+          if (!node || node.archived) continue;
+          const text = buildNodeEmbedText(node);
+          if (targetVectorStore.getStoredEmbedText('node', id) !== text) items.push({ id, text });
         }
-      } catch (err) {
-        metrics.embeddingFailures.inc({ namespace: safeNamespaceLabel(targetNs) }, pending.length);
-        log.warn('auto-embed batch failed', {
-          namespace: targetNs,
-          count: pending.length,
-          error: String(err),
-        });
+        if (!items.length) continue;
+        try {
+          const count = await embedNodeBatch(target, embeddingProvider, items);
+          if (count) {
+            metrics.embeddings.inc({ namespace: safeNamespaceLabel(targetNs) }, count);
+            cache.invalidateNamespace(targetNs);
+          }
+        } catch (err) {
+          metrics.embeddingFailures.inc({ namespace: safeNamespaceLabel(targetNs) }, items.length);
+          log.warn('auto-embed batch failed', {
+            namespace: targetNs, count: items.length, error: String(err),
+          });
+        }
       }
     });
   }
@@ -241,7 +235,8 @@ function buildCore(
         targetNs,
         config.maintenance.historyKeepVersions,
       );
-      const scopedVectorStore = new VectorStore(vecDb.db, dim, targetNs);
+      const scopedVectorStore = new VectorStore(vecDb.db, dim, targetNs, model);
+      scopedVectorStore.modelConflict = vectorStore.modelConflict;
       if (vecLoaded) scopedVectorStore.attachExistingVec();
       wireAutoEmbed(scopedStateTree, scopedVectorStore, targetNs);
 

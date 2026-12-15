@@ -42,7 +42,7 @@ describe('Semantic review', () => {
       {
         dataDir: tmpDir,
         namespace: 'default',
-        embedding: { provider: 'local', dimension: 4 },
+        embedding: { provider: 'none', dimension: 4 },
         dedup: { semanticThreshold: 0.95 },
       },
       { embeddingProvider: provider },
@@ -130,7 +130,7 @@ describe('auto-embed skip-unchanged guard', () => {
       {
         dataDir: tmpDir,
         namespace: 'default',
-        embedding: { provider: 'local', dimension: 4 },
+        embedding: { provider: 'none', dimension: 4 },
       },
       { embeddingProvider: provider },
     );

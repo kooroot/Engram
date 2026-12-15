@@ -1,6 +1,6 @@
 {
   "name": "@kooroot/engram",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "AI-native persistent multi-agent memory hub — knowledge graph, Remote Streamable HTTP MCP, Effect v4 service layer, CLI + REST.",
   "type": "module",
   "main": "dist/public.js",
@@ -40,12 +40,15 @@
   },
   "files": [
     "dist",
+    "models/blink-64m-int8.sqlite",
+    "models/NOTICE.md",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc && cp -r src/db/migrations dist/db/",
+    "build": "node scripts/prepare-local-model.mjs && tsc && cp -r src/db/migrations dist/db/",
+    "prepack": "node scripts/prepare-local-model.mjs",
     "dev": "bun src/index.ts",
     "start": "bun dist/index.js",
     "test": "bun test",

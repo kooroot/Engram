@@ -37,7 +37,7 @@ describe('reembedNamespace', () => {
     // disableAutoEmbed → nodes are created WITHOUT vectors (the backfill case),
     // while the provider + vec table are still wired up for reembed to use.
     core = createEngramCore(
-      { dataDir: tmpDir, namespace: 'default', embedding: { provider: 'local', dimension: 4 } },
+      { dataDir: tmpDir, namespace: 'default', embedding: { provider: 'none', dimension: 4 } },
       { embeddingProvider: provider, disableAutoEmbed: true },
     );
     core.stateTree.mutate([
@@ -88,6 +88,45 @@ describe('reembedNamespace', () => {
     expect(provider.batchCalls).toBe(2);
     expect(provider.totalEmbedded).toBe(3);
   });
+
+  it('checks for edits and deletion while inference is in flight, then repairs changed text', async () => {
+    const a = core.stateTree.getNodeByName('Alpha')!;
+    const b = core.stateTree.getNodeByName('Beta')!;
+    const embed = provider.embedBatch.bind(provider);
+    provider.embedBatch = async (texts) => {
+      core.stateTree.mutate([
+        { op: 'delete', node_id: a.id },
+        { op: 'update', node_id: b.id, summary: 'edited mid-flight' },
+      ]);
+      return embed(texts);
+    };
+    expect((await reembedNamespace(core)).embedded).toBe(1);
+    expect(core.vectorStore.getStoredEmbedText('node', a.id)).toBeNull();
+    expect(core.vectorStore.getStoredEmbedText('node', b.id)).toBeNull();
+    provider.embedBatch = embed;
+    expect((await reembedNamespace(core)).embedded).toBe(1);
+    core.stateTree.mutate([{ op: 'update', node_id: b.id, summary: 'edited while offline' }]);
+    expect((await reembedNamespace(core)).embedded).toBe(1);
+    expect(core.vectorStore.getStoredEmbedText('node', b.id)).toBe('edited while offline');
+  });
+
+  it('batches large external notifications and invalidates other clients after backfill', async () => {
+    const reader = createEngramCore({ dataDir: tmpDir }, { embeddingProvider: provider });
+    try {
+      reader.cache.setContext('semantic', 'old', ['x'], ['default']);
+      await reembedNamespace(core);
+      expect(reader.cache.getContext('semantic')).toBeNull();
+      const names = Array.from({ length: 140 }, (_, i) => 'bulk ' + i);
+      const ids = core.stateTree.mutate(names.map(name => ({ op: 'create', type: 'fact', name }))).results;
+      const before = provider.batchCalls;
+      reader.stateTree.notifyExternalMutation(ids.map(row => row.node_id));
+      await reader.stateTree.drainCallbacks();
+      expect(provider.batchCalls - before).toBe(3);
+      expect(reader.vectorStore.liveSourceIds('node').size).toBe(143);
+    } finally {
+      await reader.closeAsync();
+    }
+  });
 });
 
 describe('reembedNamespace — guards', () => {
@@ -110,7 +149,7 @@ describe('reembedNamespace — guards', () => {
 
     // First core creates the vec table as float[4].
     const core4 = createEngramCore(
-      { dataDir: tmpDir, namespace: 'default', embedding: { provider: 'local', dimension: 4 } },
+      { dataDir: tmpDir, namespace: 'default', embedding: { provider: 'none', dimension: 4 } },
       { embeddingProvider: new CountingProvider(4), disableAutoEmbed: true },
     );
     core4.stateTree.mutate([{ op: 'create', type: 'concept', name: 'Alpha' }]);
@@ -118,7 +157,7 @@ describe('reembedNamespace — guards', () => {
 
     // Reopen the SAME data dir with an 8-dim provider — table stays float[4].
     const core8 = createEngramCore(
-      { dataDir: tmpDir, namespace: 'default', embedding: { provider: 'local', dimension: 8 } },
+      { dataDir: tmpDir, namespace: 'default', embedding: { provider: 'none', dimension: 8 } },
       { embeddingProvider: new CountingProvider(8), disableAutoEmbed: true },
     );
     try {

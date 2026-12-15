@@ -1,6 +1,6 @@
 import type { DbAdapter, DbStatement } from '../db/driver.js';
 import type { Config } from '../config/index.js';
-import type { Node } from '../types/index.js';
+import { nodeFromRow, type Node, type NodeRow } from '../types/index.js';
 import type { EmbeddingProvider } from '../embeddings/index.js';
 import { OpenAIEmbeddingProvider } from '../embeddings/openai.js';
 import { LocalEmbeddingProvider } from '../embeddings/local.js';
@@ -45,14 +45,40 @@ export function makeEmbeddingLookup(
 export function buildNodeEmbedText(
   node: Pick<Node, 'name' | 'type' | 'properties' | 'summary'>,
 ): string {
-  return node.summary ?? `${node.name} [${node.type}]: ${JSON.stringify(node.properties)}`;
+  if (node.summary != null) return node.summary.trim() ? node.summary : node.name;
+  return `${node.name} [${node.type}]: ${JSON.stringify(node.properties)}`;
+}
+
+type EmbedItem = { id: string; text: string };
+type EmbeddingTarget = Pick<EngramCore, 'stateTree' | 'vectorStore' | 'vecDb'>;
+
+/** Inference (including any third-party request) happens outside the writer
+ * lock. Check each source again so a late result cannot revive a deleted node
+ * or overwrite an edit. One invalid row rolls back only this bounded batch. */
+export async function embedNodeBatch(
+  target: EmbeddingTarget, provider: EmbeddingProvider, items: EmbedItem[],
+): Promise<number> {
+  const vectors = await provider.embedBatch(items.map(it => it.text));
+  if (vectors.length !== items.length) throw new Error('Embedding provider returned an incomplete batch');
+  return target.vecDb.db.transaction(() => {
+    let stored = 0;
+    for (const [i, item] of items.entries()) {
+      const current = target.stateTree.getNode(item.id);
+      if (!current || current.archived || buildNodeEmbedText(current) !== item.text) continue;
+      target.vectorStore.replaceBySource({
+        source_type: 'node', source_id: item.id, text: item.text, embedding: vectors[i],
+      });
+      stored++;
+    }
+    return stored;
+  }).immediate();
 }
 
 export interface ReembedOptions {
   /** Re-embed every node, overwriting existing vectors (default: only nodes
    *  with no live vector — the backfill case after enabling embeddings late). */
   force?: boolean;
-  /** Nodes per embedding API call. Default 64. */
+  /** Nodes per embedding batch. Default 64, maximum 256. */
   batchSize?: number;
   /** Report counts without calling the provider or writing anything. */
   dryRun?: boolean;
@@ -68,16 +94,11 @@ export interface ReembedReport {
   warnings: string[];
 }
 
-// Upper bound on nodes pulled in one listing. Far above any realistic
-// single-namespace graph (current scale ~1k); a hit is surfaced as a warning
-// rather than silently truncating the backfill.
-const REEMBED_NODE_LIMIT = 1_000_000;
-
 /**
  * Backfill or refresh node embeddings for the current namespace.
  *
  * Default (incremental) embeds only nodes that have no live vector — the case
- * where embeddings were enabled after data already existed. `force` re-embeds
+ * where embeddings were enabled after data already existed or changed. `force` re-embeds
  * every node, overwriting in place. Reuses buildNodeEmbedText so backfilled
  * vectors are byte-identical to what the auto-embed hook would have produced.
  *
@@ -101,65 +122,53 @@ export async function reembedNamespace(
     );
   }
 
+  if (core.vectorStore.modelConflict) throw new Error(core.vectorStore.modelConflict);
   const tableDim = core.vectorStore.tableDimension();
   const providerDim = core.embeddingProvider.dimension;
   if (tableDim !== null && tableDim !== providerDim) {
     throw new Error(
       `Vector table is float[${tableDim}] but the provider produces ${providerDim}-dim vectors. ` +
       'A dimension change requires rebuilding the (namespace-shared) vector index, ' +
-      'which `engram reembed` does not do. Delete the vec DB file to rebuild from scratch, ' +
-      'or configure a model whose dimension matches.',
+      'which `engram reembed` does not do. Select a fresh ENGRAM_VEC_DB_FILENAME ' +
+      'or configure the original embedding model.',
     );
   }
   if (!core.vectorStore.isVecEnabled) {
     throw new Error('Re-embed requires sqlite-vec vector support, but the vector index is disabled.');
   }
 
-  const nodes = core.stateTree.searchAllNodes(REEMBED_NODE_LIMIT);
-  if (nodes.length === REEMBED_NODE_LIMIT) {
-    warnings.push(`Listed the first ${REEMBED_NODE_LIMIT} nodes; some may be unprocessed.`);
-  }
-
-  const live = core.vectorStore.liveSourceIds('node');
-  const alreadyEmbedded = nodes.reduce((n, node) => n + (live.has(node.id) ? 1 : 0), 0);
-  const targets = opts.force ? nodes : nodes.filter(node => !live.has(node.id));
-
+  const batchSize = Math.min(256, Math.max(1, Math.trunc(opts.batchSize ?? 64) || 64));
   const report: ReembedReport = {
-    namespace: ns,
-    totalNodes: nodes.length,
-    alreadyEmbedded,
-    toEmbed: targets.length,
-    embedded: 0,
-    dryRun: opts.dryRun ?? false,
-    warnings,
+    namespace: ns, totalNodes: 0, alreadyEmbedded: 0, toEmbed: 0, embedded: 0,
+    dryRun: opts.dryRun ?? false, warnings,
   };
-
-  if (opts.dryRun || targets.length === 0) return report;
-
-  const batchSize = Math.max(1, opts.batchSize ?? 64);
-  const writeBatch = core.vecDb.db.transaction(
-    (items: Array<{ id: string; text: string }>, vectors: number[][]) => {
-      for (let i = 0; i < items.length; i++) {
-        core.vectorStore.removeBySource('node', items[i].id);
-        core.vectorStore.store({
-          source_type: 'node',
-          source_id: items[i].id,
-          text: items[i].text,
-          embedding: vectors[i],
-        });
-      }
-    },
+  // No unbounded node/ID collection or read transaction across embedding calls.
+  // A rowid high-water mark keeps an active writer from extending this run.
+  const last = core.db.prepare('SELECT max(rowid) AS n FROM nodes WHERE namespace = ?').get(ns) as { n: number | null };
+  if (last.n === null) return report;
+  const page = core.db.prepare(
+    'SELECT rowid AS cursor, * FROM nodes WHERE namespace = ? AND archived = 0 '
+    + 'AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?',
   );
-
-  for (let i = 0; i < targets.length; i += batchSize) {
-    const slice = targets.slice(i, i + batchSize);
-    const items = slice.map(node => ({ id: node.id, text: buildNodeEmbedText(node) }));
-    // Embed outside the transaction (network/CPU); persist the batch atomically.
-    const vectors = await core.embeddingProvider.embedBatch(items.map(it => it.text));
-    writeBatch(items, vectors);
-    report.embedded += items.length;
+  let cursor = 0;
+  while (cursor < last.n) {
+    const rows = page.all(ns, cursor, last.n, batchSize) as (NodeRow & { cursor: number })[];
+    if (!rows.length) break;
+    cursor = rows[rows.length - 1].cursor;
+    const items: EmbedItem[] = [];
+    for (const row of rows) {
+      report.totalNodes++;
+      const text = buildNodeEmbedText(nodeFromRow(row));
+      // Refresh stale vectors, including edits made with embeddings turned off.
+      const current = core.vectorStore.getStoredEmbedText('node', row.id) === text;
+      if (current) report.alreadyEmbedded++;
+      if (!current || opts.force) items.push({ id: row.id, text });
+    }
+    report.toEmbed += items.length;
+    if (!items.length || report.dryRun) continue;
+    report.embedded += await embedNodeBatch(core, core.embeddingProvider, items);
   }
-
+  if (report.embedded) core.cache.invalidateNamespace(ns);
   return report;
 }
 
@@ -184,7 +193,7 @@ export function resolveEmbeddingProvider(
         maxRetries: config.embedding.openaiMaxRetries,
       });
     case 'local':
-      return new LocalEmbeddingProvider(config.embedding.dimension);
+      return new LocalEmbeddingProvider();
     case 'shell':
       if (!config.embedding.shellCmd) {
         throw new Error(

@@ -4,6 +4,21 @@ import { ulid } from 'ulid';
 
 type Stmt = DbStatement;
 
+function storedModel(db: DbAdapter): string | null {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'embedding_model'").get()) return null;
+  return (db.prepare('SELECT name FROM embedding_model').get() as { name: string }).name;
+}
+
+/** All namespaces share the same index. Equal widths do not imply that
+ * embeddings from different models can be compared. */
+export function vectorModelConflict(db: DbAdapter, requested: string | null): string | null {
+  const stored = storedModel(db);
+  if (stored === requested || !db.prepare('SELECT 1 FROM embeddings LIMIT 1').get()) return null;
+  return 'Vector model mismatch: index uses ' + (stored ?? 'an external or unknown model')
+    + ', requested ' + (requested ?? 'an external model')
+    + '. Keep the original provider or select a fresh ENGRAM_VEC_DB_FILENAME and re-embed.';
+}
+
 export interface VectorSearchResult {
   id: string;
   source_type: string;
@@ -14,6 +29,7 @@ export interface VectorSearchResult {
 }
 
 export class VectorStore {
+  modelConflict: string | null = null;
   private vecEnabled: boolean = false;
   private dimension: number;
   private namespace: string;
@@ -33,6 +49,7 @@ export class VectorStore {
     private db: DbAdapter,
     dimension: number = 1536,
     namespace: string = 'default',
+    private readonly model?: string | null,
   ) {
     this.dimension = dimension;
     this.namespace = namespace;
@@ -51,6 +68,10 @@ export class VectorStore {
   enableVec(loadFn: (db: DbAdapter) => void): boolean {
     try {
       loadFn(this.db);
+      if (this.model !== undefined && storedModel(this.db) !== this.model) {
+        this.modelConflict = this.configureModel(this.model);
+        if (this.modelConflict) return false;
+      }
       return this.prepareVecStatements();
     } catch {
       this.vecEnabled = false;
@@ -71,13 +92,49 @@ export class VectorStore {
     }
   }
 
-  private prepareVecStatements(): boolean {
+  private configureModel(model: string | null): string | null {
+    return this.db.transaction(() => {
+      if (storedModel(this.db) === model) return null;
+      const conflict = vectorModelConflict(this.db, model);
+      if (conflict) return conflict;
+      // A graph-only install can leave an empty float[1536] table.
+      // Inspect and replace it under the same writer lock.
+      if (this.tableDimension() !== null) {
+        if (this.db.prepare('SELECT 1 FROM vec_embeddings LIMIT 1').get()) {
+          return 'Vector model mismatch: the index contains untracked vectors.';
+        }
+        this.db.exec('DROP TABLE vec_embeddings');
+      }
+      this.db.exec('DROP TABLE IF EXISTS embedding_model');
+      if (model) {
+        this.db.exec('CREATE TABLE embedding_model (name TEXT PRIMARY KEY)');
+        this.db.prepare('INSERT INTO embedding_model VALUES (?)').run(model);
+      }
+      this.createTable();
+      return null;
+    }).immediate();
+  }
+
+  private createTable(): void {
     this.db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_embeddings USING vec0(
         id TEXT PRIMARY KEY,
         embedding float[${this.dimension}]
       )
     `);
+  }
+
+  // A different client can claim an empty index while this process has an
+  // embedding in flight. Recheck under BEGIN IMMEDIATE before storing it.
+  private checkModel(): void {
+    if (this.modelConflict) throw new Error(this.modelConflict);
+    if (this.model !== undefined && this.model !== storedModel(this.db)) {
+      throw new Error('Vector model changed on disk. Reconnect with the active embedding provider.');
+    }
+  }
+
+  private prepareVecStatements(): boolean {
+    this.createTable();
     this.insertVecStmt = this.db.prepare(
       'INSERT INTO vec_embeddings (id, embedding) VALUES (?, ?)'
     );
@@ -95,7 +152,7 @@ export class VectorStore {
       FROM embeddings e
       INNER JOIN vec_embeddings v ON v.id = e.id
       WHERE e.namespace = ?
-      ORDER BY distance ASC
+      ORDER BY distance ASC NULLS LAST
       LIMIT ?
     `);
     this.searchByTypeStmt = this.db.prepare(`
@@ -104,7 +161,7 @@ export class VectorStore {
       INNER JOIN vec_embeddings v ON v.id = e.id
       WHERE e.namespace = ?
         AND e.source_type = ?
-      ORDER BY distance ASC
+      ORDER BY distance ASC NULLS LAST
       LIMIT ?
     `);
     this.vecEnabled = true;
@@ -146,6 +203,7 @@ export class VectorStore {
     }
 
     const writeTxn = this.db.transaction(() => {
+      this.checkModel();
       this.insertEmbeddingStmt.run({
         id,
         source_type: params.source_type,
@@ -186,6 +244,7 @@ export class VectorStore {
     const id = ulid();
     const buffer = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
     const replaceTxn = this.db.transaction(() => {
+      this.checkModel();
       const existing = this.getBySourceStmt.all(
         params.source_type, params.source_id, this.namespace
       ) as Array<{ id: string }>;
@@ -257,6 +316,7 @@ export class VectorStore {
   }
 
   removeBySource(sourceType: string, sourceId: string): number {
+    if (this.modelConflict) return 0;
     const removeTxn = this.db.transaction(() => {
       const existing = this.getBySourceStmt.all(
         sourceType, sourceId, this.namespace
@@ -279,25 +339,32 @@ export class VectorStore {
     limit?: number;
     sourceType?: string;
     namespaces?: readonly string[];
+    sourceIds?: readonly string[];
   }): VectorSearchResult[] {
     if (!this.vecEnabled) {
       return [];
     }
+    this.checkModel();
 
     const vec = params.embedding instanceof Float32Array
       ? params.embedding
       : new Float32Array(params.embedding);
+    if (!vec.some(x => x !== 0)) return [];
     const buffer = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
     const limit = params.limit ?? 5;
 
     // Multi-scope path when caller passes multiple namespaces or wildcard '*'
-    const nsList = params.namespaces && params.namespaces.length > 0 ? params.namespaces : null;
-    if (nsList && (nsList.length > 1 || nsList[0] !== this.namespace)) {
+    const nsList = params.namespaces?.length ? params.namespaces : [this.namespace];
+    if (params.sourceIds || nsList.length > 1 || nsList[0] !== this.namespace) {
       const isWildcard = nsList.includes('*');
       const hasType = Boolean(params.sourceType && params.sourceType !== 'all');
       const whereParts: string[] = [];
       const args: unknown[] = [buffer];
 
+      if (params.sourceIds) {
+        whereParts.push('e.source_id IN (SELECT value FROM json_each(?))');
+        args.push(JSON.stringify(params.sourceIds));
+      }
       if (hasType) {
         whereParts.push('e.source_type = ?');
         args.push(params.sourceType);
@@ -316,7 +383,7 @@ export class VectorStore {
         FROM embeddings e
         INNER JOIN vec_embeddings v ON v.id = e.id
         ${whereSql}
-        ORDER BY distance ASC
+        ORDER BY distance ASC NULLS LAST
         LIMIT ?
       `).all(...args) as Array<{
         id: string;
@@ -327,7 +394,7 @@ export class VectorStore {
         namespace: string;
       }>;
 
-      return rows.map(r => ({
+      return rows.filter(r => Number.isFinite(r.distance)).map(r => ({
         id: r.id,
         source_type: r.source_type,
         source_id: r.source_id,
@@ -350,6 +417,7 @@ export class VectorStore {
     const output: VectorSearchResult[] = [];
 
     for (const row of results) {
+      if (!Number.isFinite(row.distance)) continue;
       const meta = this.getMetaByIdStmt.get(row.id, this.namespace) as {
         id: string;
         source_type: string;
