@@ -1,5 +1,5 @@
 import { normalizeName } from '../engine/dedup.js';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import type { EngramCore } from '../service.js';
 import type { CreateLinkOp } from '../types/operations.js';
 import { extractWithProvider, type ProviderName } from './providers.js';
@@ -10,7 +10,9 @@ export interface AutosaveReport {
   updated: number;
   skipped: number;
   /** Reason for skipping (only set when skipped > 0). */
-  skipReason?: 'too_small' | 'too_large';
+  skipReason?: 'too_small';
+  /** True when only the bounded tail of a large transcript was extracted. */
+  truncated?: boolean;
   linksCreated: number;
   /** Items dropped because an earlier item in the same batch had the same name. */
   duplicatesInBatch: number;
@@ -18,18 +20,9 @@ export interface AutosaveReport {
 }
 
 /**
- * Known limitations (Phase 1, deferred to later phases):
- *
- * - Cross-process race: `getNodeByName` → `mutate({op:'create'})` is not
- *   atomic and the `nodes` table has no UNIQUE(name) constraint, so two
- *   autosaves running concurrently against the same DB could each insert
- *   a duplicate "Foo" node. In Phase 1 the Stop hook fires once per
- *   session so collisions are rare; multi-process protection lands when
- *   adapter daemons arrive (Phase 4+).
- *
- * - Re-running on the same transcript bumps `version` even when nothing
- *   changed (no idempotency key). Stop hooks fire once per session so
- *   this is unlikely in practice; session-hash dedup is a Phase 6 task.
+ * SessionEnd hooks use a transcript stamp to skip repeated delivery of an
+ * unchanged transcript. Exact-name creates are serialized by BEGIN IMMEDIATE,
+ * so concurrent autosave processes converge on one node.
  */
 
 export interface RunAutosaveOpts {
@@ -43,10 +36,7 @@ export interface RunAutosaveOpts {
   /** Skip if transcript file is smaller than this (default 200 bytes). */
   minTranscriptBytes?: number;
   /**
-   * Skip if transcript file is larger than this (default 200_000 bytes ≈
-   * 50k tokens). Codex review flagged uncapped transcripts as a real cost
-   * concern — long sessions could send 100k+ tokens to Anthropic per Stop
-   * hook firing. Adapter scripts override via `--max-bytes` env or flag.
+   * Read at most this many trailing bytes (default 200_000 ≈ 50k tokens).
    */
   maxTranscriptBytes?: number;
 }
@@ -74,13 +64,20 @@ export async function runAutosave(opts: RunAutosaveOpts): Promise<AutosaveReport
     report.skipReason = 'too_small';
     return report;
   }
-  if (stat.size > maxBytes) {
-    report.skipped = 1;
-    report.skipReason = 'too_large';
-    return report;
+  const bytesToRead = Math.min(stat.size, maxBytes);
+  const buffer = Buffer.allocUnsafe(bytesToRead);
+  const fd = openSync(opts.transcriptPath, 'r');
+  try {
+    readSync(fd, buffer, 0, bytesToRead, stat.size - bytesToRead);
+  } finally {
+    closeSync(fd);
   }
-
-  const transcript = readFileSync(opts.transcriptPath, 'utf8');
+  let transcript = buffer.toString('utf8');
+  if (stat.size > maxBytes) {
+    report.truncated = true;
+    const firstCompleteLine = transcript.indexOf('\n');
+    if (firstCompleteLine >= 0) transcript = transcript.slice(firstCompleteLine + 1);
+  }
   const extraction = opts.extractFn
     ? await opts.extractFn(transcript)
     : await extractWithProvider({

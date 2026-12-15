@@ -21,7 +21,7 @@ export interface RegisterEngramToolsOptions {
 }
 
 /**
- * Built-in Engram v2 tool module (7 core tools + 3 multi-agent tools).
+ * Built-in Engram v3 tool module (7 core tools + 3 multi-agent tools).
  */
 export const CoreEngramToolModule: ToolModule = {
   name: 'engram-core',
@@ -40,7 +40,7 @@ export const CoreEngramToolModule: ToolModule = {
 };
 
 /**
- * Engram v2 registration entry point: wraps the MCP server with usage +
+ * Engram v3 registration entry point: wraps the MCP server with usage +
  * agent_id tracking, mounts all 10 built-in Engram tools, and mounts any
  * external orchestrator `ToolModule`s (e.g. `hub_*` tools).
  */

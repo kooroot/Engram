@@ -1,4 +1,4 @@
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { execFileSync } from 'node:child_process';
 import { createEngramCore, type EngramCore } from '../service.js';
 import * as svc from '../service.js';
@@ -10,7 +10,7 @@ import type { Period, Breakdown } from './usage.js';
 // restore) are imported INSIDE their action handlers. The CLI binary is
 // spawned by Claude Code hooks on every SessionStart / UserPromptSubmit, and
 // eagerly importing the TUI stack dominated that cold start — `ink` alone
-// costs ~183ms to import (vs ~4ms for commander, ~3ms for better-sqlite3).
+// costs ~183ms to import (vs ~4ms for commander, ~3ms for node:sqlite).
 // Lazy-loading it cut `engram context` hook latency from ~250ms to ~70ms.
 
 // Hook event names accepted by `engram context --hook-format`. Limited to
@@ -126,13 +126,12 @@ export function registerCLICommands(program: Command): void {
   program
     .command('doctor')
     .description('Diagnose Engram installation (build, data dir, embeddings, MCP registration, remote MCP)')
-    .option('--fix', 'Attempt to auto-repair detected issues')
     .option('--remote', 'Also check Remote Streamable HTTP MCP auth, tokens.yaml, OAuth 2.1, and tunnel tools')
     .option('--url <url>', 'Remote or local server base URL to probe with --remote (default: ENGRAM_PUBLIC_URL or http://127.0.0.1:3333)')
     .option('--quiet', 'Suppress the banner')
-    .action(async (opts: { fix?: boolean; quiet?: boolean; remote?: boolean; url?: string }) => {
+    .action(async (opts: { quiet?: boolean; remote?: boolean; url?: string }) => {
       const { runDoctor } = await import('./doctor.js');
-      await runDoctor({ fix: opts.fix, quiet: opts.quiet, remote: opts.remote, url: opts.url });
+      await runDoctor({ quiet: opts.quiet, remote: opts.remote, url: opts.url });
     });
 
   // ─── usage ───────────────────────────────────────
@@ -142,8 +141,8 @@ export function registerCLICommands(program: Command): void {
   program
     .command('usage')
     .description('Interactive dashboard — heatmap, stats, browse, status. Pass --plain for static output.')
-    .option('-p, --period <period>', '(--plain only) Time window: day | week | month', 'week')
-    .option('-b, --by <breakdown>', '(--plain only) Breakdown: tool | day | namespace', 'tool')
+    .addOption(new Option('-p, --period <period>', '(--plain only) Time window').choices(['day', 'week', 'month']).default('week'))
+    .addOption(new Option('-b, --by <breakdown>', '(--plain only) Breakdown').choices(['tool', 'day', 'namespace']).default('tool'))
     .option('-a, --all', '(--plain only) Include all namespaces', false)
     .option('--plain', 'Static text layout — totals + breakdown only (CI-friendly)', false)
     .action((opts: { period: string; by: string; all?: boolean; plain?: boolean }) => withCore(async (core) => {
@@ -154,18 +153,9 @@ export function registerCLICommands(program: Command): void {
         return;
       }
       const { runUsage } = await import('./usage.js');
-      const period = (['day', 'week', 'month'].includes(opts.period) ? opts.period : 'week') as Period;
-      const breakdown = (['tool', 'day', 'namespace'].includes(opts.by) ? opts.by : 'tool') as Breakdown;
+      const period = opts.period as Period;
+      const breakdown = opts.by as Breakdown;
       runUsage(core, { period, breakdown, allNamespaces: !!opts.all, plain: true });
-    }, ns())());
-
-  // Keep `engram tui` as a hidden alias so existing muscle memory still works.
-  program
-    .command('tui', { hidden: true })
-    .description('Alias for `engram usage` (interactive dashboard)')
-    .action(() => withCore(async (core) => {
-      const { runTui } = await import('./tui.js');
-      await runTui(core);
     }, ns())());
 
   // ─── status ──────────────────────────────────────
@@ -261,7 +251,7 @@ export function registerCLICommands(program: Command): void {
     .command('events')
     .description('Show recent events from the log')
     .option('-l, --limit <n>', 'Max results', '20')
-    .option('-t, --type <type>', 'Filter by event type')
+    .addOption(new Option('-t, --type <type>', 'Filter by event type').choices(['observation', 'action', 'mutation', 'query', 'system']))
     .action((opts) => withCore((core) => {
       const events = svc.listEvents(core, {
         limit: safeInt(opts.limit, 20),
@@ -292,21 +282,14 @@ export function registerCLICommands(program: Command): void {
     .description('Get context for a topic (same as get_context tool)')
     .option('-e, --entities <items>', 'Comma-separated entity names', '')
     .option('-m, --max-tokens <n>', 'Token budget', '2000')
-    .option('-s, --strategy <strategy>', 'graph | semantic | hybrid', 'hybrid')
-    .option('--hook-format <event>', 'Wrap output as Claude Code hook JSON (event: SessionStart|UserPromptSubmit)')
+    .addOption(new Option('-s, --strategy <strategy>', 'Context strategy').choices(['graph', 'semantic', 'hybrid']).default('hybrid'))
+    .addOption(new Option('--hook-format <event>', 'Wrap output as Claude Code hook JSON').choices([...HOOK_EVENTS]))
     .action((topic: string, opts: {
       entities: string;
       maxTokens: string;
       strategy: string;
       hookFormat?: string;
     }) => withCore(async (core) => {
-      if (opts.hookFormat && !HOOK_EVENTS.has(opts.hookFormat)) {
-        process.stderr.write(
-          `Invalid --hook-format: ${opts.hookFormat}. ` +
-          `Expected one of: ${[...HOOK_EVENTS].join(', ')}\n`,
-        );
-        process.exit(1);
-      }
       const entities = opts.entities
         ? opts.entities.split(',').map((s: string) => s.trim()).filter(Boolean)
         : undefined;
@@ -321,7 +304,7 @@ export function registerCLICommands(program: Command): void {
         // so a legitimate context that happens to mention "No relevant context"
         // is not silently dropped.
         if (!context || context.trim() === 'No relevant context found.') {
-          process.exit(0); // hook injects nothing
+          return; // hook injects nothing
         }
         const out = {
           hookSpecificOutput: {
@@ -339,10 +322,10 @@ export function registerCLICommands(program: Command): void {
   program
     .command('autosave <transcript>')
     .description('Extract substance from a session transcript and save to memory (twin mode)')
-    .option('-p, --provider <name>', 'LLM provider: auto | claude-cli | codex-cli | gemini-cli | anthropic', 'auto')
+    .addOption(new Option('-p, --provider <name>', 'LLM provider').choices(['auto', 'claude-cli', 'codex-cli', 'gemini-cli', 'anthropic']).default('auto'))
     .option('-m, --model <name>', 'Override default model')
     .option('--min-bytes <n>', 'Skip if transcript smaller than this', '200')
-    .option('--max-bytes <n>', 'Skip if transcript larger than this (cost guard)', '200000')
+    .option('--max-bytes <n>', 'Read at most this many trailing transcript bytes', '200000')
     .action((transcript: string, opts: {
       provider: string; model?: string; minBytes: string; maxBytes: string;
     }) => withCore(async (core) => {
@@ -370,7 +353,8 @@ export function registerCLICommands(program: Command): void {
             '[engram] no provider available: install claude/codex/gemini CLI ' +
             'or set ANTHROPIC_API_KEY\n',
           );
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
       } else if (
         opts.provider === 'claude-cli'
@@ -381,7 +365,8 @@ export function registerCLICommands(program: Command): void {
         resolvedProvider = opts.provider;
       } else {
         process.stderr.write(`[engram] unknown provider: ${opts.provider}\n`);
-        process.exit(1);
+        process.exitCode = 1;
+        return;
       }
 
       const { runAutosave } = await import('../twin/autosave.js');
@@ -401,6 +386,7 @@ export function registerCLICommands(program: Command): void {
         const summary =
           `[engram] autosave: ${report.created} created, ${report.updated} updated, ` +
           `${report.skipped} skipped${skipNote}, ${report.linksCreated} links` +
+          (report.truncated ? ', bounded tail used' : '') +
           (report.duplicatesInBatch ? `, ${report.duplicatesInBatch} dup-in-batch` : '') +
           (report.errors.length ? `, ${report.errors.length} errors` : '');
         process.stderr.write(summary + '\n');
@@ -408,7 +394,8 @@ export function registerCLICommands(program: Command): void {
           for (const e of report.errors) process.stderr.write(`  error: ${e}\n`);
           // Per Codex Task 3 review note: partial-save runs must surface non-zero
           // exit so adapter hooks can distinguish full vs degraded saves.
-          process.exit(2);
+          process.exitCode = 2;
+          return;
         }
       } catch (err) {
         process.stderr.write(`[engram] autosave failed: ${(err as Error).message}\n`);
@@ -418,7 +405,8 @@ export function registerCLICommands(program: Command): void {
           const snippet = err.rawText.slice(0, 500);
           process.stderr.write(`  raw response: ${snippet}\n`);
         }
-        process.exit(1);
+        process.exitCode = 1;
+        return;
       }
     }, ns())());
 
@@ -428,8 +416,8 @@ export function registerCLICommands(program: Command): void {
     .command('maintenance')
     .description('Run maintenance cycle (decay, archive, orphan cleanup)')
     .option('-d, --dry-run', 'Preview without making changes')
-    .option('--dedup', 'Also run retroactive dedup (Tier 1: normalized-name / token-subset / Jaccard ≥ 0.7)')
-    .option('--semantic', 'When paired with --dedup, also run Tier 2 cosine-similarity matching using stored embeddings (requires an embedding provider)')
+    .option('--dedup', 'Merge exact normalized names and show similar names for review')
+    .option('--semantic', 'With --dedup, also suggest similar nodes using stored embeddings')
     .option('--compact-history', 'Retroactively prune node version-history to keep-last-N + original v1 (bounds node_history bloat)')
     .action((opts) => withCore((core) => {
       const report = svc.runMaintenanceCycle(core, opts.dryRun ?? false, {
@@ -526,7 +514,7 @@ export function registerCLICommands(program: Command): void {
     .command('import <file>')
     .description('Import a JSON bundle into a namespace')
     .option('--target <ns>', 'Override target namespace (default: bundle.namespace)')
-    .option('--strategy <s>', 'Conflict strategy: skip|overwrite|merge|reassign', 'skip')
+    .addOption(new Option('--strategy <s>', 'Conflict strategy').choices(['skip', 'overwrite', 'merge', 'reassign']).default('skip'))
     .action(async (file, opts) => {
       const fs = await import('node:fs');
       const raw = fs.readFileSync(file, 'utf-8');
@@ -550,6 +538,7 @@ export function registerCLICommands(program: Command): void {
     .option('--host <host>', 'Host to bind', '127.0.0.1')
     .option('--tokens <path>', 'Path to tokens.yaml for per-agent auth & OAuth clients')
     .option('--public-url <url>', 'Public HTTPS origin advertised in OAuth 2.1 metadata')
+    .option('--allowed-hosts <hosts>', 'Comma-separated Host headers accepted by the server')
     .option('--stateless', 'Force stateless Streamable HTTP MCP mode', false)
     .option('--allow-unauthenticated', 'Allow binding a non-loopback host without auth (DANGEROUS)', false)
     .action(async (opts) => {
@@ -560,6 +549,9 @@ export function registerCLICommands(program: Command): void {
         app = createApp(core, {
           tokensFile: opts.tokens,
           publicUrl: opts.publicUrl,
+          allowedHosts: typeof opts.allowedHosts === 'string'
+            ? opts.allowedHosts.split(',').map((host: string) => host.trim()).filter(Boolean)
+            : undefined,
           mcpStateless: Boolean(opts.stateless),
           bindHost: opts.host,
           allowUnauthenticated: Boolean(opts.allowUnauthenticated),
@@ -567,7 +559,8 @@ export function registerCLICommands(program: Command): void {
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err));
         await core.closeAsync();
-        process.exit(1);
+        process.exitCode = 1;
+        return;
       }
       const port = parseInt(opts.port, 10);
 
@@ -579,6 +572,9 @@ export function registerCLICommands(program: Command): void {
         console.log(`  REST GET  /api/health, /api/status, /api/usage, /api/nodes, /api/search, /api/events`);
         console.log(`  REST POST /api/context, /api/brief, /api/mutate, /api/link, /api/log, /api/handoff, /api/pin-rule`);
         console.log(`  (all endpoints accept ?namespace=xyz or X-Engram-Namespace header)`);
+        if (opts.host === '0.0.0.0' || opts.host === '::') {
+          console.log(`  allowed hosts: ${opts.allowedHosts ?? opts.publicUrl ?? 'loopback only — pass --allowed-hosts'}`);
+        }
       };
 
       const bunGlobal = (globalThis as {

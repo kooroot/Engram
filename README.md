@@ -15,7 +15,7 @@
 
 ---
 
-Engram is a **local + remote MCP memory hub** that gives AI agents (Claude Code, Codex CLI, Gemini CLI, OpenAI Dots, Claude Duet, Manus, custom orchestrators) a structured, persistent memory backed by a **State-Transition Knowledge Graph**. Instead of stuffing context into markdown files or re-embedding every conversation, Engram separates immutable history from mutable state — so an agent updates a single fact in O(1) while preserving full cryptographic audit history and per-agent attribution.
+Engram is a **local + remote MCP memory hub** that gives AI agents (Claude Code, Codex CLI, Gemini CLI and custom orchestrators) structured, persistent memory backed by a **State-Transition Knowledge Graph**. Instead of stuffing context into markdown files or re-embedding every conversation, Engram separates immutable history from mutable state — so an agent updates a single fact in O(1) while preserving a content hash chain, version history and per-agent attribution.
 
 ```
 Agent learns "Alice got promoted"
@@ -35,15 +35,17 @@ Agent needs context about Alice across global + project scopes
 | Recall an entity | Embed + search + pray | Direct O(1) graph lookup + batched BFS + FTS5 + `sqlite-vec` |
 | Multi-agent memory | Isolated per-tool siloes | Shared `global` + `project:*` + `team:*` scopes with `CallerContext` attribution |
 | Cloud connectors | Local stdio only | Streamable HTTP `/mcp` + OAuth 2.1 (PKCE `S256`, rotating refresh, `/revoke`) + `tokens.yaml` |
-| Native SQLite builds | `better-sqlite3` ABI breakage | Zero-native-compile `bun:sqlite` (primary) + Node `>= 24.17.0` `node:sqlite` fallback |
+| Native SQLite builds | `better-sqlite3` ABI breakage | Zero-native-compile `node:sqlite` on Node + `bun:sqlite` on Bun |
 | Agent handoffs | Lost between sessions | Structured `engram_handoff_pack` + idempotent retries (`idempotency_key`) |
-| Audit trail | Overwritten and lost | Per-namespace SHA-256 hash-chained `events` + versioned `node_history` |
+| Audit trail | Overwritten and lost | Per-namespace SHA-256 content chain in `events` + versioned `node_history` |
 
-## Upgrading to 3.0.0
+## Upgrading to 3.1.0
 
 - Use Bun 1.4.2+ or Node.js 24.17.0+ with SQLite FTS5.
-- If you previously used `./data/engram.db`, set `ENGRAM_DATA_DIR` to the absolute path of that directory before starting Engram. The default is now always `~/.engram`.
-- Keyed writes now commit atomically across MCP, REST and Effect. [Review the API changes](#install-recommended) before upgrading library integrations.
+- Run `engram onboard` once after upgrading. It removes legacy per-turn `Stop` autosave hooks and installs `SessionEnd` hooks for Claude, Codex and Gemini.
+- `tokens.yaml` must contain at least one credential, use only known keys, and have mode `0600`. Dynamic registration cannot be combined with automatic OAuth approval.
+- `mutate_state` now supports `{ op: "unarchive", node_id }`. Fuzzy matches are review-only and never merge automatically.
+- The old `engram tui` alias and `getHookTemplates().stopAutosave` surface were removed. Use `engram usage` and `sessionEndAutosave`.
 
 ## Quick Start
 
@@ -106,7 +108,7 @@ Engram exposes the same knowledge graph through four interfaces:
 | `engram_handoff_pack` | Read/write structured cross-agent task handoff packets (`artifacts`, `open_issues`, `to_role`) |
 | `engram_pin_rule` | Pin a durable `rule` invariant (immune to confidence decay & archival, ranked first in context) |
 | `get_context` | Primary read path — multi-scope graph + semantic hybrid, token-budgeted |
-| `mutate_state` | Create / update / delete nodes (atomic `BEGIN IMMEDIATE`, idempotent, attributed) |
+| `mutate_state` | Create / update / delete / unarchive nodes (atomic `BEGIN IMMEDIATE`, idempotent, attributed) |
 | `link_entities` | Create / update / delete SPO edges (auto-upsert on triplet) |
 | `query_engram` | Lookup by id/name/type, or batched BFS graph traversal (depth ≤ 5) |
 | `search_memory` | Namespace-scoped semantic vector search (`sqlite-vec`) |
@@ -129,7 +131,7 @@ engram maintenance --dedup --compact-history
 engram backup --label before-upgrade
 engram restore --latest
 
-# Export / import (preserves v2 attribution, edges, FTS5, and event hash chain)
+# Export / import (preserves attribution, edges, FTS5, vectors, and event chain)
 engram --namespace project:hub export > hub.json
 engram import hub.json --target project:hub --strategy merge
 
@@ -144,7 +146,7 @@ All namespace-scoped routes honor `?namespace=xyz` or `X-Engram-Namespace` and e
 | Method | Path | Purpose |
 |--------|------|---------|
 | `GET` | `/api/health` | Public liveness probe (`version`, `mcp`, `auth`) |
-| `GET` | `/api/metrics` | Prometheus text metrics |
+| `GET` | `/api/metrics` | Prometheus text metrics (requires wildcard read scope when auth is enabled) |
 | `ALL` | `/mcp` | Remote Streamable HTTP MCP (stateful sessions + stateless fallback) |
 | `GET` | `/api/status`, `/api/namespaces`, `/api/usage` | Scoped stats, visible namespaces, per-agent token usage |
 | `GET` | `/api/nodes`, `/api/nodes/:id`, `/api/edges/:nodeId`, `/api/search`, `/api/events`, `/api/history/:nodeId` | Scoped read/query endpoints |
@@ -162,7 +164,7 @@ See [docs/REMOTE_MCP.md](docs/REMOTE_MCP.md) for full setup with Cloudflare Tunn
 - `GET/POST /authorize` (PKCE `S256` mandatory; **Fail-Closed `503`** without `ENGRAM_OAUTH_APPROVAL_SECRET` on public URLs, non-loopback binds, or DCR servers)
 - `POST /token` (`authorization_code`, single-use rotating `refresh_token` with family reuse revocation, `client_credentials`)
 - `POST /revoke` (RFC 7009 token/family revocation)
-- `POST /register` (RFC 7591 Dynamic Client Registration — opt-in, strict `https://`/loopback URI validation, SQLite-persisted with TTL and client caps)
+- `POST /register` (RFC 7591 Dynamic Client Registration — opt-in, operator approval required, strict `https://`/loopback URI validation, short TTL for unapproved clients)
 
 ## Write and query behavior
 
@@ -183,7 +185,7 @@ Cloud Agents (HTTPS) ──▶ Hono Edge (/mcp + OAuth 2.1 + REST /api/*)
                         EngramService (Multi-Scope + Brief + Handoffs + Idempotency)
                              │
                              ▼
-                        DbAdapter (bun:sqlite primary / node:sqlite fallback)
+                        DbAdapter (node:sqlite on Node / bun:sqlite on Bun)
                         ├── engram.db      (events, nodes, edges, node_history, nodes_fts,
                         │                   task_handoffs, idempotency_keys, usage_log,
                         │                   oauth_tokens, oauth_dynamic_clients)
@@ -192,7 +194,7 @@ Cloud Agents (HTTPS) ──▶ Hono Edge (/mcp + OAuth 2.1 + REST /api/*)
 
 ## Configuration
 
-Settings resolve in order: explicit overrides > environment variables > `<dataDir>/engram.env` or `~/.engram/engram.env` (`ENGRAM_NO_ENV_FILE=1` disables file loading) > defaults. See `.env.example` for the full reference.
+The CLI loads `engram.env`, then resolves explicit overrides > environment variables > defaults. Library calls do not mutate `process.env`; call `autoLoadEngramEnv()` explicitly if an embedding application wants file-based configuration. See `.env.example` for the full reference.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -200,7 +202,7 @@ Settings resolve in order: explicit overrides > environment variables > `<dataDi
 | `ENGRAM_NAMESPACE` | `default` | Default namespace (`default`, `global`, `project:foo`, `team:bar`) |
 | `ENGRAM_EMBEDDING_PROVIDER` | `none` | `none`, `openai`, `ollama` (default 768-dim), `local`, or `shell` (`none` never sends data to OpenAI even if `OPENAI_API_KEY` is exported) |
 | `ENGRAM_TOKENS_FILE` | `~/.engram/tokens.yaml` | Per-agent Bearer tokens & OAuth clients (fails closed on parse error) |
-| `ENGRAM_API_TOKEN` | — | Legacy wildcard Bearer token(s), comma-separated |
+| `ENGRAM_API_TOKEN` | — | Wildcard Bearer token(s), comma-separated |
 | `ENGRAM_PUBLIC_URL` | — | Public HTTPS origin for OAuth 2.1 metadata & Host allowlist |
 | `ENGRAM_OAUTH_APPROVAL_SECRET` | — | Operator secret required on interactive `/authorize` |
 | `ENGRAM_OAUTH_DYNAMIC_REGISTRATION` | `0` | Set `1` to enable RFC 7591 `POST /register` |
@@ -212,7 +214,7 @@ Settings resolve in order: explicit overrides > environment variables > `<dataDi
 
 ## Security Model
 
-- **Fail-Closed by Default:** Malformed `tokens.yaml`, empty `ENGRAM_API_TOKEN`, non-loopback binds without auth, unauthorized `engram_context_brief` scopes, and unprotected `/authorize` endpoints refuse to operate rather than falling open.
+- **Fail-Closed by Default:** Malformed, empty, or loosely permissioned `tokens.yaml`, empty `ENGRAM_API_TOKEN`, non-loopback binds without auth, unauthorized scopes, and unprotected `/authorize` endpoints refuse to operate.
 - **Per-Agent Scope Isolation:** Every MCP tool and REST read/write/export/import endpoint enforces `PolicyHook` against the caller's `readScopes` / `writeScopes` (re-derived live from config on OAuth lookups).
 - **Browser & Network Hardening:** No wildcard CORS by default; cross-origin `Origin` headers and unexpected `Host` headers (DNS rebinding) return `403`; per-endpoint `bodyLimit` and Zod bounds prevent payload DoS; per-agent MCP session caps prevent cross-agent session eviction.
 - **Persistent OAuth 2.1 Hardening:** Tokens are stored only as SHA-256 hex digests; refresh token replay immediately revokes the entire token family; absolute session lifetime (90d) bounds rotation chains.

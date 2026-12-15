@@ -124,14 +124,13 @@ export function runMaintenance(
   // M4 + P5 + storage-01: Proportional, IDEMPOTENT, cliff-free confidence decay.
   //
   // A node enjoys `archiveInactiveDays` of full confidence after its last update.
-  // Once past that inactivity threshold, decay accrues ONLY for days PAST the
-  // threshold (anchor = MAX(updated_at + inactiveDays, last_decayed_at)) — never
-  // charging the full 90-day grace period in one cliff drop (0.95^90 ≈ 0.0099).
-  // Re-running the same day advances `last_decayed_at` to now so exponent = 0.
+  // Once past that inactivity threshold, apply at most one decay step per
+  // maintenance run. An old database opened after months offline must never
+  // archive durable memories in its first maintenance pass.
   const decayExponentExpr = `
-    CAST(julianday('now')
+    MIN(1, CAST(julianday('now')
          - MAX(julianday(updated_at) + @inactiveDays, julianday(IFNULL(last_decayed_at, updated_at)))
-         AS INTEGER)
+         AS INTEGER))
   `;
 
   if (dryRun) {

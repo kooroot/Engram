@@ -31,6 +31,7 @@ export function safeNamespaceLabel(ns: string): string {
 
 interface CounterEntry { labels: LabelValues; value: number }
 interface HistogramEntry { labels: LabelValues; buckets: Map<number, number>; sum: number; count: number }
+const MAX_SERIES_PER_METRIC = 10_000;
 
 function labelsKey(labels: LabelValues): string {
   const sorted = Object.keys(labels).sort();
@@ -60,6 +61,7 @@ class Counter {
     if (existing) {
       existing.value += by;
     } else {
+      if (this.entries.size >= MAX_SERIES_PER_METRIC) return;
       this.entries.set(key, { labels, value: by });
     }
   }
@@ -86,6 +88,7 @@ class Gauge {
 
   set(labels: LabelValues, value: number): void {
     const key = labelsKey(labels);
+    if (!this.entries.has(key) && this.entries.size >= MAX_SERIES_PER_METRIC) return;
     this.entries.set(key, { labels, value });
   }
 
@@ -116,6 +119,7 @@ class Histogram {
     const key = labelsKey(labels);
     let entry = this.entries.get(key);
     if (!entry) {
+      if (this.entries.size >= MAX_SERIES_PER_METRIC) return;
       entry = { labels, buckets: new Map(this.buckets.map(b => [b, 0])), sum: 0, count: 0 };
       this.entries.set(key, entry);
     }

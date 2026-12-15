@@ -1,7 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
 import { ConfigSchema, type Config } from './schema.js';
-import { autoLoadEngramEnv } from './load-env-file.js';
 
 export type { Config };
 
@@ -17,14 +16,13 @@ export interface ConfigOverrides {
 }
 
 /**
- * Precedence (highest → lowest): explicit overrides > env vars > engram.env file > defaults.
+ * Precedence (highest → lowest): explicit overrides > environment > defaults.
  * Programmatic overrides must win so request-scoped settings (e.g., namespace
- * per REST request) aren't clobbered by ambient env. The env file is auto-loaded
- * from `<dataDir>/engram.env` or `~/.engram/engram.env` (set `ENGRAM_NO_ENV_FILE=1`
- * to disable). It NEVER overwrites already-set process.env entries.
+ * per REST request) aren't clobbered by ambient environment variables. The CLI
+ * loads engram.env before calling this function. Library consumers opt in by
+ * calling autoLoadEngramEnv themselves.
  */
 export function loadConfig(overrides: ConfigOverrides = {}): Config {
-  autoLoadEngramEnv(overrides.dataDir);
   const env = process.env;
   const explicitDataDir = overrides.dataDir ?? env['ENGRAM_DATA_DIR'];
   const embeddingProvider = overrides.embedding?.provider ?? env['ENGRAM_EMBEDDING_PROVIDER'];
@@ -65,10 +63,6 @@ export function loadConfig(overrides: ConfigOverrides = {}): Config {
         ?? (env['ENGRAM_HISTORY_KEEP_VERSIONS'] ? Number(env['ENGRAM_HISTORY_KEEP_VERSIONS']) : undefined),
     },
     dedup: {
-      semanticAutoMerge: overrides.dedup?.semanticAutoMerge
-        ?? (env['ENGRAM_DEDUP_SEMANTIC']
-          ? env['ENGRAM_DEDUP_SEMANTIC'] === '1' || env['ENGRAM_DEDUP_SEMANTIC'] === 'true'
-          : undefined),
       semanticThreshold: overrides.dedup?.semanticThreshold
         ?? (env['ENGRAM_DEDUP_SEMANTIC_THRESHOLD']
           ? Number(env['ENGRAM_DEDUP_SEMANTIC_THRESHOLD'])

@@ -94,10 +94,10 @@ export async function reembedNamespace(
   const ns = core.config.namespace;
   const warnings: string[] = [];
 
-  if (!core.embeddingProvider || !core.vectorStore.isVecEnabled) {
+  if (!core.embeddingProvider) {
     throw new Error(
-      'Re-embed requires an embedding provider and vector support. ' +
-      'Set ENGRAM_EMBEDDING_PROVIDER (e.g. openai/ollama/local) and ensure sqlite-vec loaded.',
+      'Re-embed requires an embedding provider. ' +
+      'Set ENGRAM_EMBEDDING_PROVIDER (e.g. openai/ollama/local).',
     );
   }
 
@@ -110,6 +110,9 @@ export async function reembedNamespace(
       'which `engram reembed` does not do. Delete the vec DB file to rebuild from scratch, ' +
       'or configure a model whose dimension matches.',
     );
+  }
+  if (!core.vectorStore.isVecEnabled) {
+    throw new Error('Re-embed requires sqlite-vec vector support, but the vector index is disabled.');
   }
 
   const nodes = core.stateTree.searchAllNodes(REEMBED_NODE_LIMIT);

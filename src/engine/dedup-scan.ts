@@ -1,6 +1,6 @@
 /**
  * Retroactive dedup — scans existing active nodes for duplicates using the
- * same Tier 1 heuristic as the write-time auto-dedup (isDedupCandidate).
+ * same normalized names used at write time, plus review-only suggestions.
  * Phase 6b companion to Phase 6a; handles the back-catalog of duplicates
  * that already exist in the graph from before 6a landed (or from
  * concurrent writes that slipped through).
@@ -121,6 +121,7 @@ export function findDedupClusters(
     const pairKey = (x: string, y: string) => (x < y ? `${x}\0${y}` : `${y}\0${x}`);
     const directMatches = new Map<string, { reason: 'exact' | 'substring' | 'jaccard' | 'semantic'; score: number }>();
     const recordMatch = (a: string, b: string, m: { reason: 'exact' | 'substring' | 'jaccard' | 'semantic'; score: number }) => {
+      if (m.reason !== 'exact' && (type === 'rule' || type === 'preference')) return;
       union(a, b);
       const key = pairKey(a, b);
       const prev = directMatches.get(key);
@@ -319,6 +320,7 @@ export function runDedupPass(
 
   for (const cluster of clusters) {
     for (const src of cluster.sources) {
+      if (src.matched_by !== 'exact') continue;
       try {
         const res = merge(src.id, cluster.target_id);
         report.merged_count += 1;

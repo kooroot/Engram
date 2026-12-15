@@ -20,7 +20,7 @@ const TokenEntrySchema = z.object({
   default_namespace: z.string().max(64).optional(),
   read_scopes: z.array(scopeString).default(['global']),
   write_scopes: z.array(scopeString).default([]),
-}).refine(v => Boolean(v.token || v.token_sha256), {
+}).strict().refine(v => Boolean(v.token || v.token_sha256), {
   message: 'Each token entry must specify either `token` or `token_sha256`',
 });
 
@@ -34,11 +34,13 @@ const OAuthClientSchema = z.object({
   default_namespace: z.string().max(64).optional(),
   read_scopes: z.array(scopeString).default(['global']),
   write_scopes: z.array(scopeString).default([]),
-});
+}).strict();
 
 export const TokensFileSchema = z.object({
   tokens: z.array(TokenEntrySchema).default([]),
   oauth_clients: z.array(OAuthClientSchema).default([]),
+}).strict().refine(v => v.tokens.length > 0 || v.oauth_clients.length > 0, {
+  message: 'tokens.yaml must contain at least one token or OAuth client',
 });
 
 export type TokenEntryConfig = z.infer<typeof TokenEntrySchema>;
@@ -100,7 +102,7 @@ export interface CallerResolverOptions {
  * Supports three credential sources simultaneously:
  *   1. OAuth 2.1 access tokens issued by `/token`
  *   2. Per-agent scoped tokens from `~/.engram/tokens.yaml`
- *   3. Legacy `ENGRAM_API_TOKEN` (wildcard scopes for backward compatibility)
+ *   3. `ENGRAM_API_TOKEN` wildcard credentials for simple single-tenant deployments
  */
 export class CallerResolver {
   private readonly compiledTokens: CompiledToken[] = [];

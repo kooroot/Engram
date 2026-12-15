@@ -57,7 +57,7 @@ export interface OAuthServerOptions {
   refreshTokenTtlSeconds?: number;
   /** Maximum absolute session lifetime across refresh rotations in seconds (default 7776000 = 90d). */
   absoluteSessionTtlSeconds?: number;
-  /** Dynamic client registration TTL in seconds (default 7776000 = 90d). */
+  /** Unapproved dynamic client registration TTL in seconds (default 3600 = 1h). */
   dynamicClientTtlSeconds?: number;
   /** Auth code lifetime in seconds (default 300 = 5m). */
   codeTtlSeconds?: number;
@@ -165,6 +165,7 @@ export class OAuth2Server {
   private readonly clients = new Map<string, OAuthClientConfig>();
   private readonly dynamicClientIds = new Set<string>();
   private readonly dynamicClientExpiry = new Map<string, number>();
+  private readonly authorizedDynamicClientIds = new Set<string>();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
   private readonly pendingConsents = new Map<string, PendingConsent>();
   // In-memory fallback stores used only when `opts.db` is omitted
@@ -194,12 +195,20 @@ export class OAuth2Server {
     this.tokenTtlMs = (opts.tokenTtlSeconds ?? 86_400) * 1000;
     this.refreshTokenTtlMs = (opts.refreshTokenTtlSeconds ?? 30 * 86_400) * 1000;
     this.absoluteSessionTtlMs = (opts.absoluteSessionTtlSeconds ?? 90 * 86_400) * 1000;
-    this.dynamicClientTtlMs = (opts.dynamicClientTtlSeconds ?? 90 * 86_400) * 1000;
+    // Unapproved registrations are short-lived so an anonymous caller cannot
+    // occupy the entire registration pool for months.
+    this.dynamicClientTtlMs = (opts.dynamicClientTtlSeconds ?? 3_600) * 1000;
     this.codeTtlMs = (opts.codeTtlSeconds ?? 300) * 1000;
     this.autoApprove = opts.autoApprove ?? (process.env['ENGRAM_OAUTH_AUTO_APPROVE'] === '1');
     this.approvalSecret = opts.approvalSecret ?? process.env['ENGRAM_OAUTH_APPROVAL_SECRET'];
     this.dynamicRegistration = opts.dynamicRegistration
       ?? (process.env['ENGRAM_OAUTH_DYNAMIC_REGISTRATION'] === '1');
+    if (this.dynamicRegistration && this.autoApprove) {
+      throw new Error(
+        'OAuth dynamic registration cannot be combined with automatic approval. ' +
+        'Configure ENGRAM_OAUTH_APPROVAL_SECRET or disable one of these options.'
+      );
+    }
     this.maxDynamicClients = opts.maxDynamicClients ?? 50;
     this.maxPendingAuth = opts.maxPendingAuth ?? 500;
     this.maxPendingAuthPerClient = opts.maxPendingAuthPerClient ?? 20;
@@ -208,7 +217,7 @@ export class OAuth2Server {
 
     // Reload persisted dynamic clients first (authz-07: survive server restarts),
     // then overlay static config clients so static tokens.yaml always takes precedence.
-    if (this.tokenStore) {
+    if (this.tokenStore && this.dynamicRegistration) {
       this.tokenStore.pruneExpiredDynamicClients();
       for (const dynClient of this.tokenStore.listDynamicClients()) {
         this.clients.set(dynClient.client_id, dynClient);
@@ -270,7 +279,7 @@ export class OAuth2Server {
   private getClient(clientId: string): OAuthClientConfig | null {
     const cached = this.clients.get(clientId);
     if (cached) return cached;
-    if (this.tokenStore) {
+    if (this.tokenStore && this.dynamicRegistration) {
       const persisted = this.tokenStore.getDynamicClient(clientId);
       if (persisted) {
         this.clients.set(clientId, persisted);
@@ -428,6 +437,17 @@ export class OAuth2Server {
     const familyId = opts.familyId ?? generateToken('fam');
     const absoluteExpiresAt = opts.absoluteExpiresAt ?? (now + this.absoluteSessionTtlMs);
 
+    // Once an operator authorizes a dynamic client, keep its registration for
+    // the same absolute lifetime as the token family. Unapproved registrations
+    // retain the short TTL assigned by /register.
+    if (this.dynamicClientIds.has(client.client_id)) {
+      if (this.tokenStore) this.tokenStore.saveDynamicClient(client, absoluteExpiresAt);
+      else {
+        this.dynamicClientExpiry.set(client.client_id, absoluteExpiresAt);
+        this.authorizedDynamicClientIds.add(client.client_id);
+      }
+    }
+
     const accessExpiresAt = Math.min(now + this.tokenTtlMs, absoluteExpiresAt);
     const accessToken = generateToken('eng_oa');
     const accessDigestHex = sha256Digest(accessToken).toString('hex');
@@ -478,6 +498,35 @@ export class OAuth2Server {
     return { consents, codes };
   }
 
+  private evictOldestPendingConsent(clientId?: string): boolean {
+    for (const [nonce, consent] of this.pendingConsents) {
+      if (!clientId || consent.clientId === clientId) {
+        this.pendingConsents.delete(nonce);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private makeRoomForDynamicClient(): boolean {
+    if (this.dynamicClientIds.size < this.maxDynamicClients) return true;
+    if (this.tokenStore) {
+      const evicted = this.tokenStore.deleteOldestUnapprovedDynamicClient();
+      if (!evicted) return false;
+      this.dynamicClientIds.delete(evicted);
+      this.clients.delete(evicted);
+      return true;
+    }
+    for (const clientId of this.dynamicClientIds) {
+      if (this.authorizedDynamicClientIds.has(clientId)) continue;
+      this.dynamicClientIds.delete(clientId);
+      this.dynamicClientExpiry.delete(clientId);
+      this.clients.delete(clientId);
+      return true;
+    }
+    return false;
+  }
+
   private issueAuthCode(client: OAuthClientConfig, redirectUri: string, codeChallenge: string): string | null {
     this.sweepExpired();
     if (
@@ -510,6 +559,7 @@ export class OAuth2Server {
         for (const id of [...this.dynamicClientIds]) {
           if (!live.has(id)) {
             this.dynamicClientIds.delete(id);
+            this.authorizedDynamicClientIds.delete(id);
             this.clients.delete(id);
           }
         }
@@ -521,6 +571,7 @@ export class OAuth2Server {
         if (exp <= now) {
           this.dynamicClientExpiry.delete(id);
           this.dynamicClientIds.delete(id);
+          this.authorizedDynamicClientIds.delete(id);
           this.clients.delete(id);
         }
       }
@@ -573,7 +624,7 @@ export class OAuth2Server {
         return c.json({ error: 'registration_disabled', error_description: 'Dynamic client registration is disabled' }, 403);
       }
       this.sweepExpired();
-      if (this.dynamicClientIds.size >= this.maxDynamicClients) {
+      if (!this.makeRoomForDynamicClient()) {
         return c.json({
           error: 'too_many_clients',
           error_description: `Dynamic client limit (${this.maxDynamicClients}) reached`,
@@ -678,6 +729,12 @@ export class OAuth2Server {
       }
 
       this.sweepExpired();
+      if (this.pendingConsents.size >= this.maxPendingAuth) {
+        this.evictOldestPendingConsent();
+      }
+      if (this.countPendingForClient(client.client_id).consents >= this.maxPendingAuthPerClient) {
+        this.evictOldestPendingConsent(client.client_id);
+      }
       if (
         this.pendingConsents.size >= this.maxPendingAuth
         || this.countPendingForClient(client.client_id).consents >= this.maxPendingAuthPerClient

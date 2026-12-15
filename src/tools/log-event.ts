@@ -12,7 +12,7 @@ import {
 const logEventInputSchema = {
   type: z.enum(EVENT_TYPES).describe('Event type'),
   source: z.enum(['user', 'agent', 'system']).default('agent').describe('Event source'),
-  session_id: z.string().optional().describe('Session identifier to group related events'),
+  session_id: z.string().min(1).max(256).optional().describe('Session identifier to group related events'),
   content: z.record(z.unknown())
     .refine(val => JSON.stringify(val).length <= 100_000,
       { message: 'Content payload must be under 100KB' })

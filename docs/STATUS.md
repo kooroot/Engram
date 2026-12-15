@@ -1,18 +1,18 @@
-# Engram — Project Status Report (`v2.1.0`)
+# Engram — Project Status Report (`v3.1.0`)
 
 **Date:** 2026-12-15
-**Version:** `@kooroot/engram@2.1.0`
+**Version:** `@kooroot/engram@3.1.0`
 **Repo:** https://github.com/kooroot/Engram
 
 ---
 
 ## Executive Summary
 
-Engram v2 upgrades the battle-tested v0.5.4 local 3-tier knowledge graph engine into a **multi-agent Remote MCP memory hub** with **Effect v4 service boundaries**, **zero-native-compile SQLite (`bun:sqlite` + `node:sqlite`)**, **multi-scope reads**, **agent/role/task attribution**, **PolicyHook enforcement**, **OAuth 2.1**, and **cross-agent handoff packets** — while keeping 100% zero-downtime compatibility with existing `engram.db` files.
+Engram v3.1 is a stabilized **multi-agent Remote MCP memory hub** with exact-only automatic deduplication, safe active-only import/export, atomic vector replacement, cross-process cache invalidation, bounded session autosave, fail-closed authentication, and owner-only data/backup permissions.
 
 ---
 
-## Architecture Overview (v2)
+## Architecture Overview (v3.1)
 
 ```
 ┌──────────────────────────────┐  stdio   ┌───────────────────────────────────────┐
@@ -37,7 +37,7 @@ Engram v2 upgrades the battle-tested v0.5.4 local 3-tier knowledge graph engine 
                                           └───────────────────┬───────────────────┘
                                                               │ DbAdapter
                                           ┌───────────────────▼───────────────────┐
-                                          │ bun:sqlite (primary) / node:sqlite    │
+                                          │ node:sqlite (Node) / bun:sqlite (Bun) │
                                           │ WAL + FTS5 (012) + sqlite-vec         │
                                           │ Migrations 001..017 (zero-downtime)   │
                                           └───────────────────────────────────────┘
@@ -45,22 +45,22 @@ Engram v2 upgrades the battle-tested v0.5.4 local 3-tier knowledge graph engine 
 
 ---
 
-## Codebase Inventory (`v2.1.0`)
+## Codebase Inventory (`v3.1.0`)
 
 | Dimension | Value |
 | :--- | :--- |
-| TypeScript source files (`src/`) | **77** |
+| TypeScript source files (`src/`) | **84** |
 | SQL migrations (`src/db/migrations/`) | **17** (`001`–`017`, atomic `BEGIN IMMEDIATE` execution) |
-| Test files (`tests/`) | **26** (all passing on both `bun test` / `bun:sqlite` and `vitest` / `node:sqlite`, plus full `src/` + `tests/` strict `tsc`) |
+| Test files (`tests/`) | **29** (Bun and Node runtime suites plus strict `tsc`) |
 | MCP tools | **10** (7 upgraded core tools + `engram_context_brief`, `engram_handoff_pack`, `engram_pin_rule`) |
 | REST endpoints | **23+** (scoped read/export/import + write/handoff/brief/pin-rule/usage + OAuth 2.1 `/authorize`, `/token`, `/revoke`, `/register` + `/mcp`) |
-| Runtime SQLite driver | Native `bun:sqlite` (with automatic macOS custom libsqlite3 detection for `sqlite-vec` and WeakRef statement finalization on close) + `node:sqlite` fallback; `better-sqlite3` removed |
+| Runtime SQLite driver | Native `node:sqlite` under Node and `bun:sqlite` under Bun, with `sqlite-vec` support and no third-party native SQLite binding |
 | Service & Policy framework | **Effect v4** (`effect@4.2.1` `Context.Service`, `Schema.TaggedError`, `Layer`) |
 | CI & Package exports | GitHub Actions CI (`typecheck`, `build`, Bun + Node tests) + standalone CLI (`engram`) + library exports (`.`, `./effect`, `./policy`, `./auth`, `./api`, `./mcp`, `./db`) |
 
 ---
 
-## v2 Upgrades Completed
+## Major Upgrades Completed
 
 | Phase | Deliverables | Status |
 | :--- | :--- | :---: |
@@ -93,5 +93,5 @@ Engram v2 upgrades the battle-tested v0.5.4 local 3-tier knowledge graph engine 
 
 1. **No automatic `VACUUM`:** `nodes_fts` is rowid-keyed to `nodes.rowid` (`012_conditional_fts_triggers.sql`). Never run `VACUUM` without rebuilding `nodes_fts` in the same transaction.
 2. **Concurrent write & migration safety:** `initMainDb()`/`initVecDb()` set `busy_timeout = 10000` before `journal_mode = WAL` and run pending migrations atomically inside `BEGIN IMMEDIATE` (with `SQLITE_BUSY` retry); `StateTree.mutate()`, `StateTree.link()`, `StateTree.mergeNodes()`, `VectorStore.store()`, and `EventLog.append()` all use `BEGIN IMMEDIATE`.
-3. **Rule & Preference preservation:** `runMaintenance()` explicitly skips `type IN ('rule', 'preference')` during confidence decay, low-confidence archival, and orphan archival, and computes excess-day decay past `archiveInactiveDays` (no 90-day cliff).
+3. **Durable memory preservation:** `runMaintenance()` skips `rule` / `preference` nodes and applies at most one confidence-decay step per run, so opening an old database cannot archive months of memory in one pass. Archived nodes can be restored with `mutate_state { op: "unarchive" }`.
 4. **Scope, Transport & OAuth security:** Every REST GET/export/import/write endpoint and MCP tool enforces `PolicyHook`; `tokens.yaml` load errors, empty `ENGRAM_API_TOKEN`, and unauthenticated non-loopback binds fail closed; CORS defaults to disabled with `Origin` + `Host` DNS-rebinding guards; per-agent MCP session caps prevent cross-agent eviction DoS; OAuth tokens (`015` & `016`) persist as SHA-256 digests with refresh family reuse revocation, live client scope re-derivation, `/revoke`, and SQLite-persisted DCR clients; idempotency keys (`017`) are namespace-scoped with SHA-256 request payload verification.

@@ -9,8 +9,8 @@ import {
 } from './context.js';
 
 const mergeNodesInputSchema = {
-  source_id: z.string().describe('ID of the node to be merged away (archived)'),
-  target_id: z.string().describe('ID of the node that will survive as the canonical entity'),
+  source_id: z.string().min(1).max(128).describe('ID of the node to be merged away (archived)'),
+  target_id: z.string().min(1).max(128).describe('ID of the node that will survive as the canonical entity'),
   namespace: z.string().max(64).optional().describe('Optional target scope/namespace'),
   task_id: z.string().max(128).optional().describe('Optional task ID attribution'),
   idempotency_key: z.string().min(1).max(128).optional().describe('Optional deduplication key for safe retries'),

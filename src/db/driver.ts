@@ -1,5 +1,5 @@
 /**
- * Thin SQLite driver abstraction for Engram v2.
+ * Thin SQLite driver abstraction for Engram v3.
  *
  * Uses `bun:sqlite` on Bun and built-in `node:sqlite` on Node.js.
  * Both runtimes support `sqlite-vec` extension

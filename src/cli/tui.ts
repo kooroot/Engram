@@ -5,7 +5,7 @@ import { App } from '../tui/index.js';
 
 export async function runTui(core: EngramCore): Promise<void> {
   if (!process.stdout.isTTY) {
-    console.error('engram tui requires a TTY. Pipe the regular CLI commands instead (engram usage --plain).');
+    console.error('Interactive usage requires a TTY. Use `engram usage --plain` in scripts and pipes.');
     process.exit(1);
   }
   const app = render(React.createElement(App, { core }), {

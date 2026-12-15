@@ -93,6 +93,11 @@ export class IdempotencyStore {
       );
     }
     const reqHash = hashIdempotencyPayload(requestPayload);
+    if (row.request_hash === null && reqHash !== null) {
+      throw new IdempotencyConflictError(
+        `Idempotency key '${key}' predates payload hashing and cannot be safely replayed; use a new key`
+      );
+    }
     if (row.request_hash !== reqHash) {
       throw new IdempotencyConflictError(
         `Idempotency key '${key}' was already used with a different request payload`,

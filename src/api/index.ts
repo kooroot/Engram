@@ -2,13 +2,14 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import type { EngramCore } from '../service.js';
 import { metrics, renderMetrics, startTimer } from '../metrics.js';
 import { log, newRequestId } from '../logger.js';
 import { RateLimiter, type RateLimitConfig } from '../rate-limit.js';
 import { ENGRAM_VERSION } from '../version.js';
 import { EngramPolicyError, ScopeOnlyPolicyService, type PolicyHookService } from '../policy/index.js';
-import { CallerResolver, loadTokensFile, resolveTokensFilePath, type TokensFileConfig } from '../auth/tokens.js';
+import { CallerResolver, loadTokensFile, resolveTokensFilePath, TokensFileSchema, type TokensFileConfig } from '../auth/tokens.js';
 import { extractHostnameFromHostHeader, isLoopbackHost, OAuth2Server } from '../auth/oauth.js';
 import { StreamableMcpRouter } from './mcp-transport.js';
 import { IdempotencyConflictError } from '../db/idempotency.js';
@@ -22,7 +23,7 @@ import { registerTransfer } from './transfer.js';
  * Resolve rate-limiter key (authz-08). Priority:
  * 1. Verified Bearer token fingerprint (ONLY when auth middleware actually validated the token —
  *    never trust arbitrary unvalidated Bearer headers on PUBLIC_PATHS like /token or /register)
- * 2. X-Forwarded-For first hop (only when ENGRAM_TRUST_PROXY=1)
+ * 2. X-Forwarded-For last hop (only when ENGRAM_TRUST_PROXY=1)
  * 3. Peer remote IP via Bun native `c.env.requestIP(c.req.raw)` (under Bun.serve)
  * 4. Peer remote IP via Hono `@hono/node-server/conninfo` (under Node)
  * 5. 'anon' fallback
@@ -42,7 +43,8 @@ async function resolveClientKey(
   }
 
   if (trustProxy) {
-    const fwd = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
+    const forwarded = c.req.header('x-forwarded-for')?.split(',').map((v: string) => v.trim()).filter(Boolean);
+    const fwd = forwarded?.at(-1);
     if (fwd) return `ip:${fwd}`;
   }
 
@@ -68,13 +70,24 @@ async function resolveClientKey(
   return 'anon';
 }
 
-/** Normalize /api/nodes/01HXYZ to /api/nodes/:id for metric cardinality */
+const FIXED_METRIC_PATHS = new Set([
+  '/api/brief', '/api/context', '/api/events', '/api/export', '/api/handoff',
+  '/api/health', '/api/import', '/api/link', '/api/log', '/api/merge',
+  '/api/metrics', '/api/mutate', '/api/namespaces', '/api/nodes',
+  '/api/pin-rule', '/api/search', '/api/status', '/api/usage', '/mcp',
+  '/authorize', '/token', '/revoke', '/register',
+  '/.well-known/oauth-protected-resource', '/.well-known/oauth-authorization-server',
+]);
+
+/** Normalize dynamic and unknown paths before using them as metric labels. */
 function normalizePath(path: string): string {
-  return path
-    .replace(/\/api\/nodes\/[^/]+/, '/api/nodes/:id')
-    .replace(/\/api\/edges\/[^/]+/, '/api/edges/:nodeId')
-    .replace(/\/api\/history\/[^/]+/, '/api/history/:nodeId')
-    .replace(/\/api\/handoff\/[^/]+/, '/api/handoff/:taskId');
+  const normalized = path
+    .replace(/^\/api\/nodes\/[^/]+$/, '/api/nodes/:id')
+    .replace(/^\/api\/edges\/[^/]+$/, '/api/edges/:nodeId')
+    .replace(/^\/api\/history\/[^/]+$/, '/api/history/:nodeId')
+    .replace(/^\/api\/handoff\/[^/]+$/, '/api/handoff/:taskId');
+  if (FIXED_METRIC_PATHS.has(normalized) || normalized.includes('/:')) return normalized;
+  return normalized.startsWith('/api/') ? '/api/:unmatched' : '/:unmatched';
 }
 
 export interface ApiOptions {
@@ -159,11 +172,17 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
 
   // Load `tokens.yaml` (if provided or discovered on disk).
   // Fail closed on load/parse errors so a broken config never silently disables auth.
-  let tokensConfig: TokensFileConfig | undefined = opts.tokensConfig;
+  let tokensConfig: TokensFileConfig | undefined = opts.tokensConfig
+    ? TokensFileSchema.parse(opts.tokensConfig)
+    : undefined;
   if (!tokensConfig && opts.tokensFile !== false) {
     const filePath = resolveTokensFilePath(defaultCore.config.dataDir, opts.tokensFile);
     if (filePath) {
       try {
+          const mode = fs.statSync(filePath).mode;
+          if ((mode & 0o077) !== 0) {
+            throw new Error('tokens.yaml must not be readable or writable by group/others (run chmod 600)');
+          }
         tokensConfig = loadTokensFile(filePath);
         log.info('tokens_loaded', {
           path: filePath,
@@ -232,6 +251,22 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       + `Configure tokens.yaml / ENGRAM_API_TOKEN, or pass --allow-unauthenticated / ENGRAM_ALLOW_UNAUTHENTICATED=1 to override.`,
     );
   }
+
+  const rlConfig = opts.rateLimit ?? envRateLimit();
+  const limiter = rlConfig === false ? null : new RateLimiter(rlConfig);
+  const conninfoPromise = limiter
+    ? import('@hono/node-server/conninfo').then(m => m.getConnInfo).catch(() => null)
+    : Promise.resolve(null);
+  const rateLimitResponse = async (c: any): Promise<Response | null> => {
+    if (!limiter) return null;
+    const key = await resolveClientKey(c, trustProxy, await conninfoPromise);
+    const { allowed, retryAfterMs } = limiter.tryConsume(key);
+    if (allowed) return null;
+    c.header('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+    c.header('X-RateLimit-Burst', String(limiter.config.burst));
+    c.header('X-RateLimit-Refill-Per-Sec', String(limiter.config.refillPerSecond));
+    return c.json({ error: 'Too many requests', retry_after_ms: retryAfterMs }, 429);
+  };
 
   const mcpRouter = new StreamableMcpRouter({
     core: defaultCore,
@@ -320,8 +355,8 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     }));
   }
 
-  // Auth & Caller resolution: runs BEFORE rate limit so unauthenticated
-  // requests don't consume legit agent rate budget.
+  // Auth & Caller resolution. Missing and invalid credentials are throttled by
+  // the same per-client limiter before returning an auth error.
   app.use('*', async (c, next) => {
     const headerHints = {
       agentId: c.req.header('x-engram-agent-id')?.trim() || undefined,
@@ -344,6 +379,8 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
 
     const header = c.req.header('authorization') ?? '';
     if (!header.startsWith('Bearer ')) {
+      const limited = await rateLimitResponse(c);
+      if (limited) return limited;
       metrics.authFailures.inc({ reason: 'missing' });
       log.warn('auth_missing', { path: c.req.path });
       const origin = (opts.publicUrl ?? process.env['ENGRAM_PUBLIC_URL'] ?? new URL(c.req.url).origin).replace(/\/+$/, '');
@@ -354,6 +391,8 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     const token = header.slice(7).trim();
     const caller = resolver.resolveBearer(token, headerHints);
     if (!caller) {
+      const limited = await rateLimitResponse(c);
+      if (limited) return limited;
       metrics.authFailures.inc({ reason: 'invalid' });
       log.warn('auth_invalid', { path: c.req.path });
       return c.json({ error: 'Invalid token' }, 403);
@@ -365,27 +404,14 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   });
 
   // Rate limiting (per token fingerprint or remote address)
-  const rlConfig = opts.rateLimit ?? envRateLimit();
-  const limiter = rlConfig === false ? null : new RateLimiter(rlConfig);
-
   if (limiter) {
-    const conninfoPromise = import('@hono/node-server/conninfo')
-      .then(m => m.getConnInfo)
-      .catch(() => null);
-
     app.use('*', async (c, next) => {
       if (c.req.path === '/api/health' || c.req.path === '/api/metrics' || c.req.path.startsWith('/.well-known/')) {
         return next();
       }
 
-      const key = await resolveClientKey(c, trustProxy, await conninfoPromise);
-      const { allowed, retryAfterMs } = limiter.tryConsume(key);
-      if (!allowed) {
-        c.header('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
-        c.header('X-RateLimit-Burst', String(limiter.config.burst));
-        c.header('X-RateLimit-Refill-Per-Sec', String(limiter.config.refillPerSecond));
-        return c.json({ error: 'Too many requests', retry_after_ms: retryAfterMs }, 429);
-      }
+      const limited = await rateLimitResponse(c);
+      if (limited) return limited;
       return next();
     });
   }
@@ -440,6 +466,10 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   // ─── Metrics & Health ──────────────────────────
 
   app.get('/api/metrics', (c) => {
+    const caller = c.get('caller');
+    if (resolver.isAuthRequired && !caller.readScopes.includes('*')) {
+      return c.json({ error: 'SCOPE_DENIED', message: 'Metrics require wildcard read scope' }, 403);
+    }
     return c.text(renderMetrics(), 200, { 'Content-Type': 'text/plain; version=0.0.4' });
   });
 

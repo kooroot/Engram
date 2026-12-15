@@ -4,7 +4,7 @@ import * as p from '@clack/prompts';
 import chalk from 'chalk';
 import type { EngramCore } from '../service.js';
 import { openDatabase } from '../db/driver.js';
-import { listBackups, createBackup, type BackupEntry } from './backup.js';
+import { listBackups, createBackup, pruneOldBackups, type BackupEntry } from './backup.js';
 
 export interface RestoreOptions {
   id?: string;
@@ -45,9 +45,7 @@ export function hasOtherOpenConnections(dbPath: string): boolean {
 export async function runRestore(core: EngramCore, opts: RestoreOptions): Promise<void> {
   const all = listBackups(core);
   if (all.length === 0) {
-    console.log(chalk.yellow('No backups found.'));
-    console.log(chalk.dim(`  Run \`engram backup\` first to create one.`));
-    return;
+    throw new Error('No backups found. Run `engram backup` first.');
   }
 
   let target: BackupEntry | undefined;
@@ -56,9 +54,7 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
   } else if (opts.id) {
     target = all.find(b => b.id === opts.id || b.meta.label === opts.id);
     if (!target) {
-      console.log(chalk.red(`No backup matches: ${opts.id}`));
-      console.log(chalk.dim('  Run `engram backups` to list available backups.'));
-      return;
+      throw new Error(`No backup matches: ${opts.id}. Run engram backups to list available backups.`);
     }
   } else {
     const selected = await p.select<string>({
@@ -112,63 +108,46 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
     throw new Error(`Backup '${target.id}' is missing main database file: ${backupMain}`);
   }
 
-  if (!opts.noSafetyBackup) {
-    console.log(chalk.dim('  Creating safety backup of current state...'));
-    // Protect target.id from pruning so restoring the oldest backup can never delete itself!
-    createBackup(core, {
-      label: 'pre-restore',
-      silent: true,
-      protectIds: new Set([target.id]),
-    });
-  }
-
-  // Re-verify the source backup still exists before closing or mutating live DB files.
-  if (!fs.existsSync(backupMain)) {
-    throw new Error(`Backup '${target.id}' disappeared before restore could copy it: ${backupMain}`);
-  }
-
-  // Stage copies to temp files in dataDir first so atomic rename never leaves a half-written DB.
   const tmpMain = `${main}.restore-tmp-${process.pid}`;
-  const tmpVec  = `${vec}.restore-tmp-${process.pid}`;
+  const tmpVec = `${vec}.restore-tmp-${process.pid}`;
   const hasBackupVec = fs.existsSync(backupVec);
+  let safety: BackupEntry | undefined;
+  let replacing = false;
   try {
     fs.copyFileSync(backupMain, tmpMain);
     if (hasBackupVec) fs.copyFileSync(backupVec, tmpVec);
-  } catch (err) {
-    try { if (fs.existsSync(tmpMain)) fs.unlinkSync(tmpMain); } catch { /* ignore */ }
-    try { if (fs.existsSync(tmpVec)) fs.unlinkSync(tmpVec); } catch { /* ignore */ }
-    throw err;
-  }
-
-  // Close DB connections so we can verify exclusive ownership and overwrite cleanly.
-  await core.closeAsync();
-
-  // periphery-08: refuse to overwrite the live DB while another Engram/MCP
-  // process still holds it open (otherwise that process keeps writing to an
-  // unlinked WAL and its writes silently vanish or diverge).
-  if (!opts.force && (hasOtherOpenConnections(main) || hasOtherOpenConnections(vec))) {
-    try { if (fs.existsSync(tmpMain)) fs.unlinkSync(tmpMain); } catch { /* ignore */ }
-    try { if (fs.existsSync(tmpVec)) fs.unlinkSync(tmpVec); } catch { /* ignore */ }
-    throw new Error(
-      `Restore aborted: another process currently has the Engram database open (${main}). `
-      + `Close running MCP servers / \`engram serve\` first, or pass --force to override.`,
-    );
-  }
-
-  // Remove WAL/SHM files so the restored DB isn't blended with stale journal.
-  for (const ext of ['-wal', '-shm']) {
-    for (const f of [main + ext, vec + ext]) {
-      if (fs.existsSync(f)) {
-        try { fs.unlinkSync(f); } catch { /* ignore */ }
-      }
+    if (!opts.noSafetyBackup) {
+      await core.stateTree.drainCallbacks();
+      // The live connection is needed to take a snapshot. Only a successful
+      // restore may advance the retention window.
+      safety = createBackup(core, { label: 'pre-restore', silent: true, skipPrune: true });
     }
-  }
 
-  fs.renameSync(tmpMain, main);
-  try { fs.chmodSync(main, 0o600); } catch { /* best-effort */ }
-  if (hasBackupVec) {
-    fs.renameSync(tmpVec, vec);
-    try { fs.chmodSync(vec, 0o600); } catch { /* best-effort */ }
+    await core.closeAsync();
+    if (!opts.force && (hasOtherOpenConnections(main) || hasOtherOpenConnections(vec))) {
+      throw new Error(
+        `Restore aborted: another process currently has the Engram database open (${main}). ` +
+        'Close running MCP servers and engram serve before retrying.',
+      );
+    }
+
+    replacing = true;
+    for (const db of [main, vec]) {
+      for (const ext of ['-wal', '-shm']) fs.rmSync(db + ext, { force: true });
+    }
+    fs.chmodSync(tmpMain, 0o600);
+    fs.renameSync(tmpMain, main);
+    if (hasBackupVec) {
+      fs.chmodSync(tmpVec, 0o600);
+      fs.renameSync(tmpVec, vec);
+    } else {
+      // Never mix a restored database with another snapshot's vectors.
+      fs.rmSync(vec, { force: true });
+    }
+    if (safety) pruneOldBackups(core, undefined, new Set([target.id, safety.id]));
+  } finally {
+    for (const copy of [tmpMain, tmpVec]) fs.rmSync(copy, { force: true });
+    if (safety && !replacing) fs.rmSync(safety.path, { recursive: true, force: true });
   }
 
   console.log(chalk.green(`✓ Restored from ${target.id}`));

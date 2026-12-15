@@ -12,14 +12,14 @@ import {
 const mutateInputSchema = {
   operations: z.array(opSchema).max(50).optional()
     .describe('Array of mutation operations (max 50). When omitted, a flat single op may be passed at the top level.'),
-  op: z.enum(['create', 'update', 'delete']).optional()
+  op: z.enum(['create', 'update', 'delete', 'unarchive']).optional()
     .describe('(flat single-op) Mutation kind. Use this with the matching shape fields below instead of `operations`.'),
   type: z.string().max(64).optional().describe('(flat create) Node type'),
   name: z.string().max(512).optional().describe('(flat create/update) Node name'),
   properties: propertiesSchema.describe('(flat create) Properties'),
   summary: z.string().max(2000).optional().describe('(flat create/update) Summary'),
   confidence: z.number().min(0).max(1).optional().describe('(flat) Confidence'),
-  node_id: z.string().optional().describe('(flat update/delete) Target node id'),
+  node_id: z.string().max(128).optional().describe('(flat update/delete/unarchive) Target node id'),
   set: propertiesSchema.describe('(flat update) Properties to set'),
   unset: z.array(z.string().max(128)).max(100).optional().describe('(flat update) Properties to remove'),
   namespace: z.string().max(64).optional().describe('Optional target scope/namespace'),
@@ -30,8 +30,8 @@ const mutateInputSchema = {
 export function registerMutateState(server: McpServer, ctx: ToolRuntimeContext): void {
   server.registerTool('mutate_state', {
     description:
-      'Create, update, or delete nodes in the Cognitive State Tree. ' +
-      'Pass `operations: [{op:"create"|"update"|"delete", ...}]` for one or more atomic mutations. ' +
+      'Create, update, delete, or unarchive nodes in the Cognitive State Tree. ' +
+      'Pass `operations: [{op:"create"|"update"|"delete"|"unarchive", ...}]` for one or more atomic mutations. ' +
       'A single flat operation (no `operations` wrapper) is also accepted and auto-wrapped.',
     inputSchema: mutateInputSchema,
   }, async (input) => {

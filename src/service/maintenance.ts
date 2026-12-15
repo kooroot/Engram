@@ -81,6 +81,8 @@ export function runMaintenanceCycle(
   let historyCompacted: number | undefined;
   if (opts.compactHistory) historyCompacted = runHistoryCompaction(core.db, ns, keepN, false).historyPruned;
 
+  core.cache.invalidateNamespace(ns);
+
   const statsAfter = getStatus(core);
   return {
     ...report,

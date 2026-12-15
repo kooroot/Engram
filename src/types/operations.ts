@@ -22,7 +22,13 @@ export type DeleteNodeOp = {
   node_id: string;
 };
 
-export type MutationOp = CreateNodeOp | UpdateNodeOp | DeleteNodeOp;
+export type UnarchiveNodeOp = {
+  op: 'unarchive';
+  node_id: string;
+  confidence?: number;
+};
+
+export type MutationOp = CreateNodeOp | UpdateNodeOp | DeleteNodeOp | UnarchiveNodeOp;
 
 export type CreateLinkOp = {
   op: 'create';
@@ -74,7 +80,7 @@ export interface MutationResult {
   /** True if a `create` was auto-converted to an update on a matching node. */
   auto_merged?: boolean;
   /** Why the dedup matched — only set when auto_merged is true. */
-  matched_by?: 'exact' | 'substring' | 'jaccard';
+  matched_by?: 'exact';
   /** The name requested by the caller (differs from canonical node name when auto-merged). */
   requested_name?: string;
 }

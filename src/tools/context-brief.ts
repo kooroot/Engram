@@ -9,7 +9,7 @@ import {
 } from '../policy/index.js';
 import { buildHierarchyScopes, normalizeReadScopes } from '../engine/scopes.js';
 import {
-  assertValidNamespace,
+  assertValidReadScope,
   formatToolError,
   type ToolRuntimeContext,
 } from './context.js';
@@ -42,7 +42,7 @@ export async function resolveAndAuthorizeBriefScopes(
 
   if (explicitRequest) {
     for (const s of read_scopes!) {
-      if (s !== '*') assertValidNamespace(s);
+      assertValidReadScope(s);
     }
     effectiveScopes = normalizeReadScopes(defaultNamespace, read_scopes);
     await authorizeCaller(policy, caller, 'engram_context_brief', {
@@ -59,9 +59,8 @@ export async function resolveAndAuthorizeBriefScopes(
       fallbackNamespace: caller.defaultNamespace ?? defaultNamespace,
     });
   } else {
-    const nonWildcard = caller.readScopes.filter(s => s !== '*');
-    const base = nonWildcard.length > 0 && !caller.readScopes.some(s => s.endsWith('*'))
-      ? normalizeReadScopes(defaultNamespace, nonWildcard)
+    const base = caller.readScopes.length > 0
+      ? normalizeReadScopes(defaultNamespace, caller.readScopes)
       : [caller.defaultNamespace ?? defaultNamespace];
     effectiveScopes = base.includes('global') ? base : ['global', ...base];
   }

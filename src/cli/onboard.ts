@@ -140,6 +140,7 @@ function writeEnvFile(dataDir: string, answers: OnboardAnswers): string {
   if (answers.embeddingDimension) lines.push(`export ENGRAM_EMBEDDING_DIMENSION=${answers.embeddingDimension}`);
   const envPath = path.join(dataDir, 'engram.env');
   fs.writeFileSync(envPath, lines.join('\n') + '\n', { mode: 0o600 });
+  fs.chmodSync(envPath, 0o600);
   return envPath;
 }
 
@@ -539,7 +540,8 @@ export async function runOnboard(): Promise<void> {
     'Review — about to apply',
   );
 
-  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dataDir, 0o700);
   p.log.success(`Data directory ready  ${dataDir}`);
 
   const envPath = writeEnvFile(dataDir, answers);
@@ -757,26 +759,21 @@ function quoteIfNeeded(s: string): string {
 export type HostAi = 'claude' | 'codex' | 'gemini';
 
 // Hook scripts use execFileSync (not exec) to avoid shell injection.
-// `__ENGRAM_BIN__` is replaced at install time with an absolute path so the
+// `__ENGRAM_BIN_JSON__` is replaced at install time with an encoded path so the
 // hook works under the host AI's environment, which may not inherit the
 // user's PATH (e.g. when launched from a GUI).
 //
-// `__HOST_AI__` is replaced with 'claude' | 'codex' | 'gemini' so the
+// `__HOST_AI_JSON__` is replaced with 'claude' | 'codex' | 'gemini' so the
 // autosave/context subprocess knows which host AI CLI should service the
 // LLM call (via ENGRAM_HOST_AI env var).
 //
-// `__STOP_NOOP__` is replaced with either:
-//   - `` (empty) for Claude  — empty stdout is valid on Stop
-//   - `process.stdout.write('{"continue": true}\n');` for Codex/Gemini,
-//      since Codex rejects empty stdout on Stop ("exit 0 with no output
-//      is invalid") and it's harmless on Gemini's SessionEnd.
 const SESSION_START_HOOK = `#!/usr/bin/env node
 // Engram SessionStart hook — injects "where we left off" project context.
 import { execFileSync } from 'node:child_process';
 import { basename } from 'node:path';
 
-const ENGRAM_BIN = '__ENGRAM_BIN__';
-const ENGRAM_HOST_AI = '__HOST_AI__';
+const ENGRAM_BIN = __ENGRAM_BIN_JSON__;
+const ENGRAM_HOST_AI = __HOST_AI_JSON__;
 const project = basename(process.cwd());
 try {
   // engram CLI emits the hook JSON itself when --hook-format is set.
@@ -799,8 +796,8 @@ const PROMPT_INJECT_HOOK = `#!/usr/bin/env node
 // prompt and injects them as additionalContext for THIS turn only.
 import { execFileSync } from 'node:child_process';
 
-const ENGRAM_BIN = '__ENGRAM_BIN__';
-const ENGRAM_HOST_AI = '__HOST_AI__';
+const ENGRAM_BIN = __ENGRAM_BIN_JSON__;
+const ENGRAM_HOST_AI = __HOST_AI_JSON__;
 
 let payload = '';
 for await (const chunk of process.stdin) payload += chunk;
@@ -827,8 +824,8 @@ try {
 } catch { /* engram down or no context — skip silently */ }
 `;
 
-const STOP_AUTOSAVE_HOOK = `#!/usr/bin/env node
-// Engram SessionEnd/Stop hook — runs when a session ends. Reads the transcript
+const SESSION_END_AUTOSAVE_HOOK = `#!/usr/bin/env node
+// Engram SessionEnd hook — runs when a session ends. Reads the transcript
 // and extracts substance to save persistently via the host AI's light model.
 //
 // Guards (periphery-06):
@@ -842,12 +839,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const ENGRAM_BIN = '__ENGRAM_BIN__';
-const ENGRAM_HOST_AI = '__HOST_AI__';
+const ENGRAM_BIN = __ENGRAM_BIN_JSON__;
+const ENGRAM_HOST_AI = __HOST_AI_JSON__;
 
 // Guard 1: prevent recursive firing when autosave invokes the host CLI
 if (process.env['ENGRAM_AUTOSAVE_RUNNING'] === '1') {
-  __STOP_NOOP__
   process.exit(0);
 }
 
@@ -862,7 +858,6 @@ try {
 } catch { /* malformed stdin — skip silently */ }
 
 if (!transcriptPath) {
-  __STOP_NOOP__
   process.exit(0);
 }
 
@@ -878,7 +873,6 @@ try {
     try {
       const prev = JSON.parse(fs.readFileSync(stampFile, 'utf8'));
       if (prev && prev.sig === sig && Date.now() - (prev.ts || 0) < 3_600_000) {
-        __STOP_NOOP__
         process.exit(0);
       }
     } catch { /* ignore corrupt stamp */ }
@@ -903,7 +897,6 @@ const child = spawn(ENGRAM_BIN,
 // 'error' event that crashes the hook process.
 child.on('error', () => { /* engram missing or unspawnable — skip silently */ });
 child.unref();
-__STOP_NOOP__
 process.exit(0);
 `;
 
@@ -922,47 +915,38 @@ function resolveEngramBin(): { bin: string; resolved: boolean } {
 }
 
 function renderTemplate(tpl: string, engramBin: string, hostAi: HostAi): string {
-  // Claude Stop accepts empty stdout; Codex Stop and Gemini SessionEnd do not
-  // strictly require it but Codex explicitly rejects empty Stop stdout. A
-  // `{"continue": true}` no-op is valid on all three.
-  const stopNoOp = hostAi === 'claude'
-    ? ''
-    : `process.stdout.write('{"continue": true}\\n');`;
   return tpl
-    .replace(/__ENGRAM_BIN__/g, engramBin)
-    .replace(/__HOST_AI__/g, hostAi)
-    .replace(/__STOP_NOOP__/g, stopNoOp);
+    .replaceAll('__ENGRAM_BIN_JSON__', () => JSON.stringify(engramBin))
+    .replaceAll('__HOST_AI_JSON__', () => JSON.stringify(hostAi));
+}
+
+const ENGRAM_HOOK_SCRIPT_NAMES = [
+  'session-start.mjs',
+  'prompt-inject.mjs',
+  'prompt-nudge.mjs',
+  'session-end-autosave.mjs',
+  'stop-autosave.mjs',
+] as const;
+
+function isEngramHookCommand(command: string): boolean {
+  const normalized = command.replaceAll('\\', '/');
+  return normalized.includes('/hooks/')
+    && ENGRAM_HOOK_SCRIPT_NAMES.some(name => normalized.includes(name));
 }
 
 /**
  * Exposed for integration tests and install paths. Render hook scripts
  * parameterized for a given host AI.
- *
- * Back-compat: legacy callers pass a single string (the engram binary path)
- * and get the 'claude' variant — preserves the pre-Phase-4 signature.
  */
 export function getHookTemplates(
-  optsOrBin: string | { engramBin: string; hostAi: HostAi } = { engramBin: 'engram', hostAi: 'claude' },
+  { engramBin, hostAi }: { engramBin: string; hostAi: HostAi } = { engramBin: 'engram', hostAi: 'claude' },
 ) {
-  const { engramBin, hostAi } = typeof optsOrBin === 'string'
-    ? { engramBin: optsOrBin, hostAi: 'claude' as HostAi }
-    : optsOrBin;
   return {
     sessionStart: renderTemplate(SESSION_START_HOOK, engramBin, hostAi),
     promptInject: renderTemplate(PROMPT_INJECT_HOOK, engramBin, hostAi),
-    stopAutosave: renderTemplate(STOP_AUTOSAVE_HOOK, engramBin, hostAi),
+    sessionEndAutosave: renderTemplate(SESSION_END_AUTOSAVE_HOOK, engramBin, hostAi),
   } as const;
 }
-
-/**
- * @deprecated Contains the Claude-variant substitution only. New callers
- * should use `getHookTemplates({engramBin, hostAi})`.
- */
-export const HOOK_TEMPLATES = {
-  sessionStart: renderTemplate(SESSION_START_HOOK, 'engram', 'claude'),
-  promptInject: renderTemplate(PROMPT_INJECT_HOOK, 'engram', 'claude'),
-  stopAutosave: renderTemplate(STOP_AUTOSAVE_HOOK, 'engram', 'claude'),
-} as const;
 
 async function installClaudeHooks(dataDir: string, engramBin: string): Promise<void> {
   const tpl = getHookTemplates({ engramBin, hostAi: 'claude' });
@@ -981,8 +965,10 @@ async function installClaudeHooks(dataDir: string, engramBin: string): Promise<v
   const promptInjectPath = path.join(hooksDir, 'prompt-inject.mjs');
   fs.writeFileSync(promptInjectPath, tpl.promptInject, { mode: 0o755 });
 
-  const stopAutosavePath = path.join(hooksDir, 'stop-autosave.mjs');
-  fs.writeFileSync(stopAutosavePath, tpl.stopAutosave, { mode: 0o755 });
+  const sessionEndAutosavePath = path.join(hooksDir, 'session-end-autosave.mjs');
+  const legacyStopPath = path.join(hooksDir, 'stop-autosave.mjs');
+  if (fs.existsSync(legacyStopPath)) fs.rmSync(legacyStopPath);
+  fs.writeFileSync(sessionEndAutosavePath, tpl.sessionEndAutosave, { mode: 0o755 });
 
   p.log.success(`Claude hook scripts written to ${hooksDir}`);
 
@@ -1000,21 +986,14 @@ async function installClaudeHooks(dataDir: string, engramBin: string): Promise<v
 
   const hooks = (settings['hooks'] ?? {}) as Record<string, unknown[]>;
 
-  // Remove any existing engram hook entry (matching either exact installed paths
-  // or legacy ~/.engram/hooks/ substring; periphery-18).
-  const claudeScriptPaths = new Set([sessionStartPath, promptInjectPath, stopAutosavePath]);
+  // Remove managed Engram hooks from any previous data directory.
   function stripEngramHooks(event: string): void {
     if (!Array.isArray(hooks[event])) return;
     hooks[event] = (hooks[event] as Array<Record<string, unknown>>).filter(h => {
       const cmds = (h['hooks'] as Array<Record<string, unknown>>) ?? [];
       return !cmds.some(c => {
         if (typeof c['command'] !== 'string') return false;
-        const cmd = c['command'] as string;
-        if ([...claudeScriptPaths].some(p => cmd.includes(p))) return true;
-        return cmd.includes('.engram/hooks/')
-          // Only strip claude-scoped hooks here; leave codex/gemini alone
-          && !cmd.includes('.engram/hooks/codex/')
-          && !cmd.includes('.engram/hooks/gemini/');
+        return isEngramHookCommand(c['command'] as string);
       });
     });
   }
@@ -1052,7 +1031,7 @@ async function installClaudeHooks(dataDir: string, engramBin: string): Promise<v
   mergeHookEntry('SessionEnd', {
     hooks: [{
       type: 'command',
-      command: `node ${JSON.stringify(stopAutosavePath)}`,
+      command: `node ${JSON.stringify(sessionEndAutosavePath)}`,
       timeout: 30,
     }],
   });
@@ -1075,10 +1054,12 @@ async function installCodexHooks(dataDir: string, engramBin: string): Promise<vo
   // lives one directory up in ~/.engram/hooks/.
   const sessionStartPath = path.join(hooksDir, 'session-start.mjs');
   const promptInjectPath = path.join(hooksDir, 'prompt-inject.mjs');
-  const stopAutosavePath = path.join(hooksDir, 'stop-autosave.mjs');
+  const sessionEndAutosavePath = path.join(hooksDir, 'session-end-autosave.mjs');
+  const legacyStopPath = path.join(hooksDir, 'stop-autosave.mjs');
+  if (fs.existsSync(legacyStopPath)) fs.rmSync(legacyStopPath);
   fs.writeFileSync(sessionStartPath, tpl.sessionStart, { mode: 0o755 });
   fs.writeFileSync(promptInjectPath, tpl.promptInject, { mode: 0o755 });
-  fs.writeFileSync(stopAutosavePath, tpl.stopAutosave, { mode: 0o755 });
+  fs.writeFileSync(sessionEndAutosavePath, tpl.sessionEndAutosave, { mode: 0o755 });
 
   p.log.success(`Codex hook scripts written to ${hooksDir}`);
 
@@ -1096,17 +1077,13 @@ async function installCodexHooks(dataDir: string, engramBin: string): Promise<vo
   }
 
   const events = (hooksConfig['hooks'] ?? {}) as Record<string, unknown[]>;
-  // Filter by the actual absolute script paths we're about to write, not by
-  // a hardcoded "~/.engram/hooks/codex/" substring. Users with a custom
-  // ENGRAM_DATA_DIR would otherwise see duplicates on re-install.
-  const codexScriptPaths = new Set([sessionStartPath, promptInjectPath, stopAutosavePath]);
   const mergeEvent = (name: string, entry: Record<string, unknown>): void => {
     if (!Array.isArray(events[name])) events[name] = [];
     events[name] = (events[name] as Array<Record<string, unknown>>).filter(e => {
       const hs = (e['hooks'] as Array<Record<string, unknown>>) ?? [];
       return !hs.some(h => {
         const cmd = typeof h['command'] === 'string' ? (h['command'] as string) : '';
-        return [...codexScriptPaths].some(p => cmd.includes(p));
+        return isEngramHookCommand(cmd);
       });
     });
     (events[name] as unknown[]).push(entry);
@@ -1121,9 +1098,20 @@ async function installCodexHooks(dataDir: string, engramBin: string): Promise<vo
     matcher: '',
     hooks: [{ type: 'command', command: `node ${JSON.stringify(promptInjectPath)}`, timeout: 5 }],
   });
-  mergeEvent('Stop', {
+  // Remove the v3.0 per-turn autosave before installing the session-level hook.
+  if (Array.isArray(events['Stop'])) {
+    events['Stop'] = (events['Stop'] as Array<Record<string, unknown>>).filter(e => {
+      const hs = (e['hooks'] as Array<Record<string, unknown>>) ?? [];
+      return !hs.some(h => {
+        const cmd = typeof h['command'] === 'string' ? h['command'] : '';
+        return isEngramHookCommand(cmd);
+      });
+    });
+    if (events['Stop'].length === 0) delete events['Stop'];
+  }
+  mergeEvent('SessionEnd', {
     matcher: '',
-    hooks: [{ type: 'command', command: `node ${JSON.stringify(stopAutosavePath)}`, timeout: 30 }],
+    hooks: [{ type: 'command', command: `node ${JSON.stringify(sessionEndAutosavePath)}`, timeout: 30 }],
   });
 
   hooksConfig['hooks'] = events;
@@ -1132,7 +1120,7 @@ async function installCodexHooks(dataDir: string, engramBin: string): Promise<vo
   // Enable the hooks feature flag in config.toml.
   enableCodexHooksFlag();
 
-  p.log.success('Codex hooks installed  (SessionStart + UserPromptSubmit + Stop)');
+  p.log.success('Codex hooks installed  (SessionStart + UserPromptSubmit + SessionEnd)');
 }
 
 /**
@@ -1230,7 +1218,7 @@ async function installGeminiHooks(dataDir: string, engramBin: string): Promise<v
   const sessionStartPath = path.join(hooksDir, 'session-start.mjs');
   const sessionEndPath = path.join(hooksDir, 'session-end-autosave.mjs');
   fs.writeFileSync(sessionStartPath, tpl.sessionStart, { mode: 0o755 });
-  fs.writeFileSync(sessionEndPath, tpl.stopAutosave, { mode: 0o755 });
+  fs.writeFileSync(sessionEndPath, tpl.sessionEndAutosave, { mode: 0o755 });
 
   p.log.success(`Gemini hook scripts written to ${hooksDir}`);
 
@@ -1247,23 +1235,20 @@ async function installGeminiHooks(dataDir: string, engramBin: string): Promise<v
     }
   }
   const events = (settings['hooks'] ?? {}) as Record<string, unknown[]>;
-  // Filter by the actual absolute script paths we're about to write — same
-  // rationale as installCodexHooks (custom dataDir → no false-match misses).
-  const geminiScriptPaths = new Set([sessionStartPath, sessionEndPath]);
   const mergeEvent = (name: string, entry: Record<string, unknown>): void => {
     if (!Array.isArray(events[name])) events[name] = [];
     events[name] = (events[name] as Array<Record<string, unknown>>).filter(e => {
       const hs = (e['hooks'] as Array<Record<string, unknown>>) ?? [];
       return !hs.some(h => {
         const cmd = typeof h['command'] === 'string' ? (h['command'] as string) : '';
-        return [...geminiScriptPaths].some(p => cmd.includes(p));
+        return isEngramHookCommand(cmd);
       });
     });
     (events[name] as unknown[]).push(entry);
   };
 
   // Gemini config `timeout` is in MILLISECONDS (per gemini hooks docs).
-  // Our existing stop-autosave template reads `transcript_path` from stdin;
+  // The session-end autosave template reads `transcript_path` from stdin;
   // we ASSUME Gemini's SessionEnd stdin includes that field per its hooks
   // contract. If it doesn't, autosave will silently no-op (early exit path).
   // TODO: verify against a real SessionEnd payload and add transcript-tail

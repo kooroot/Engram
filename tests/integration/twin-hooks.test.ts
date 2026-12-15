@@ -59,57 +59,64 @@ function runHook(
 describe('getHookTemplates substitution', () => {
   it('substitutes the engram binary path in all three templates', () => {
     const t = getHookTemplates({ engramBin: '/usr/local/bin/engram', hostAi: 'claude' });
-    expect(t.sessionStart).toContain("ENGRAM_BIN = '/usr/local/bin/engram'");
-    expect(t.promptInject).toContain("ENGRAM_BIN = '/usr/local/bin/engram'");
-    expect(t.stopAutosave).toContain("ENGRAM_BIN = '/usr/local/bin/engram'");
+    expect(t.sessionStart).toContain('ENGRAM_BIN = "/usr/local/bin/engram"');
+    expect(t.promptInject).toContain('ENGRAM_BIN = "/usr/local/bin/engram"');
+    expect(t.sessionEndAutosave).toContain('ENGRAM_BIN = "/usr/local/bin/engram"');
     // No leftover placeholders.
     expect(t.sessionStart).not.toContain('__ENGRAM_BIN__');
     expect(t.promptInject).not.toContain('__ENGRAM_BIN__');
-    expect(t.stopAutosave).not.toContain('__ENGRAM_BIN__');
+    expect(t.sessionEndAutosave).not.toContain('__ENGRAM_BIN__');
     expect(t.sessionStart).not.toContain('__HOST_AI__');
     expect(t.promptInject).not.toContain('__HOST_AI__');
-    expect(t.stopAutosave).not.toContain('__HOST_AI__');
-    expect(t.stopAutosave).not.toContain('__STOP_NOOP__');
+    expect(t.sessionEndAutosave).not.toContain('__HOST_AI__');
+    expect(t.sessionEndAutosave).not.toContain('__STOP_NOOP__');
   });
 
   it('defaults to bare "engram" + claude when no args are given', () => {
     const t = getHookTemplates();
-    expect(t.sessionStart).toContain("ENGRAM_BIN = 'engram'");
-    expect(t.sessionStart).toContain("ENGRAM_HOST_AI = 'claude'");
+    expect(t.sessionStart).toContain('ENGRAM_BIN = "engram"');
+    expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "claude"');
   });
 
-  it('accepts the legacy single-string signature as a claude variant', () => {
-    const t = getHookTemplates('/some/bin/engram');
-    expect(t.sessionStart).toContain("ENGRAM_BIN = '/some/bin/engram'");
-    expect(t.sessionStart).toContain("ENGRAM_HOST_AI = 'claude'");
-    // Claude variant: no `{"continue": true}` no-op in the Stop template.
-    expect(t.stopAutosave).not.toContain('"continue": true');
+  it('renders the current object signature as a claude variant', () => {
+    const t = getHookTemplates({ engramBin: '/some/bin/engram', hostAi: 'claude' });
+    expect(t.sessionStart).toContain('ENGRAM_BIN = "/some/bin/engram"');
+    expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "claude"');
+    expect(t.sessionEndAutosave).not.toContain('"continue": true');
+  });
+
+  it('safely encodes quotes, backslashes and replacement markers in binary paths', () => {
+    const binary = `/tmp/eng'ram\\$&/bin`;
+    const t = getHookTemplates({ engramBin: binary, hostAi: 'codex' });
+    expect(t.sessionStart).toContain(`ENGRAM_BIN = ${JSON.stringify(binary)}`);
+    expect(t.promptInject).toContain(`ENGRAM_BIN = ${JSON.stringify(binary)}`);
+    expect(t.sessionEndAutosave).toContain(`ENGRAM_BIN = ${JSON.stringify(binary)}`);
   });
 });
 
 describe('getHookTemplates per-host-AI variants', () => {
-  it('claude variant: Stop hook exits silently (no {"continue": true})', () => {
+  it('claude variant uses a silent session-end hook', () => {
     const t = getHookTemplates({ engramBin: '/bin/engram', hostAi: 'claude' });
-    expect(t.stopAutosave).not.toContain('"continue": true');
-    expect(t.sessionStart).toContain("ENGRAM_HOST_AI = 'claude'");
-    expect(t.promptInject).toContain("ENGRAM_HOST_AI = 'claude'");
-    expect(t.stopAutosave).toContain("ENGRAM_HOST_AI = 'claude'");
+    expect(t.sessionEndAutosave).not.toContain('"continue": true');
+    expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "claude"');
+    expect(t.promptInject).toContain('ENGRAM_HOST_AI = "claude"');
+    expect(t.sessionEndAutosave).toContain('ENGRAM_HOST_AI = "claude"');
   });
 
-  it('codex variant: Stop hook emits {"continue": true} (codex requires non-empty stdout)', () => {
+  it('codex variant uses a silent session-end hook', () => {
     const t = getHookTemplates({ engramBin: '/bin/engram', hostAi: 'codex' });
-    expect(t.stopAutosave).toContain('"continue": true');
-    expect(t.sessionStart).toContain("ENGRAM_HOST_AI = 'codex'");
-    expect(t.promptInject).toContain("ENGRAM_HOST_AI = 'codex'");
-    expect(t.stopAutosave).toContain("ENGRAM_HOST_AI = 'codex'");
+    expect(t.sessionEndAutosave).not.toContain('"continue": true');
+    expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "codex"');
+    expect(t.promptInject).toContain('ENGRAM_HOST_AI = "codex"');
+    expect(t.sessionEndAutosave).toContain('ENGRAM_HOST_AI = "codex"');
   });
 
-  it('gemini variant: Stop/SessionEnd hook emits {"continue": true} no-op (harmless)', () => {
+  it('gemini variant uses a silent session-end hook', () => {
     const t = getHookTemplates({ engramBin: '/bin/engram', hostAi: 'gemini' });
-    expect(t.stopAutosave).toContain('"continue": true');
-    expect(t.sessionStart).toContain("ENGRAM_HOST_AI = 'gemini'");
-    expect(t.promptInject).toContain("ENGRAM_HOST_AI = 'gemini'");
-    expect(t.stopAutosave).toContain("ENGRAM_HOST_AI = 'gemini'");
+    expect(t.sessionEndAutosave).not.toContain('"continue": true');
+    expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "gemini"');
+    expect(t.promptInject).toContain('ENGRAM_HOST_AI = "gemini"');
+    expect(t.sessionEndAutosave).toContain('ENGRAM_HOST_AI = "gemini"');
   });
 
   it('all variants forward ENGRAM_HOST_AI via env to the engram subprocess', () => {
@@ -119,14 +126,14 @@ describe('getHookTemplates per-host-AI variants', () => {
       expect(t.sessionStart).toContain('ENGRAM_HOST_AI');
       expect(t.sessionStart).toMatch(/env:\s*\{[^}]*ENGRAM_HOST_AI/);
       expect(t.promptInject).toMatch(/env:\s*\{[^}]*ENGRAM_HOST_AI/);
-      expect(t.stopAutosave).toMatch(/env:\s*\{[^}]*ENGRAM_HOST_AI/);
+      expect(t.sessionEndAutosave).toMatch(/env:\s*\{[^}]*ENGRAM_HOST_AI/);
     }
   });
 
   it('no leftover placeholders in any variant', () => {
     for (const hostAi of ['claude', 'codex', 'gemini'] as const) {
       const t = getHookTemplates({ engramBin: '/bin/engram', hostAi });
-      for (const body of [t.sessionStart, t.promptInject, t.stopAutosave]) {
+      for (const body of [t.sessionStart, t.promptInject, t.sessionEndAutosave]) {
         expect(body).not.toContain('__ENGRAM_BIN__');
         expect(body).not.toContain('__HOST_AI__');
         expect(body).not.toContain('__STOP_NOOP__');
@@ -279,8 +286,8 @@ describe('twin Claude Code hook templates', () => {
     });
   });
 
-  describe('stop-autosave.mjs', () => {
-    const scriptPath = writeHook('stop-autosave.mjs', tpl.stopAutosave);
+  describe('session-end-autosave.mjs', () => {
+    const scriptPath = writeHook('session-end-autosave.mjs', tpl.sessionEndAutosave);
 
     it('spawns engram autosave with transcript_path and --max-bytes guard', async () => {
       const { status } = runHook(
@@ -313,8 +320,8 @@ describe('twin Claude Code hook templates', () => {
 
     it('does not crash when engram binary is missing', async () => {
       // Render template pointing at a non-existent path
-      const brokenTpl = getHookTemplates('/nonexistent/path/to/engram');
-      const brokenScript = writeHook('stop-broken.mjs', brokenTpl.stopAutosave);
+      const brokenTpl = getHookTemplates({ engramBin: '/nonexistent/path/to/engram', hostAi: 'claude' });
+      const brokenScript = writeHook('stop-broken.mjs', brokenTpl.sessionEndAutosave);
       const { status } = runHook(
         brokenScript,
         JSON.stringify({ transcript_path: '/tmp/x.jsonl' }),

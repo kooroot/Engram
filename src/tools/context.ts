@@ -9,12 +9,20 @@ import { normalizeReadScopes } from '../engine/scopes.js';
 import { IdempotencyConflictError } from '../db/idempotency.js';
 
 export const NAMESPACE_REGEX = /^[a-zA-Z0-9_\-.:]+$/;
+export const READ_SCOPE_REGEX = /^(?:\*|[a-zA-Z0-9_\-.:]+\*?)$/;
 
 export function assertValidNamespace(ns: string): string {
   if (!ns || ns.length > 64 || !NAMESPACE_REGEX.test(ns)) {
     throw new Error(`Invalid namespace format: '${ns}'`);
   }
   return ns;
+}
+
+export function assertValidReadScope(scope: string): string {
+  if (!scope || scope.length > 64 || !READ_SCOPE_REGEX.test(scope)) {
+    throw new Error(`Invalid read scope format: '${scope}'`);
+  }
+  return scope;
 }
 
 export interface ToolRuntimeContext {
@@ -53,18 +61,15 @@ export function resolveReadScopes(
 ): { scopes: string[]; caller: CallerContext } {
   const caller = ctx.getCaller();
   if (input.read_scopes && input.read_scopes.length > 0) {
-    for (const s of input.read_scopes) {
-      if (s !== '*') assertValidNamespace(s);
-    }
+    for (const s of input.read_scopes) assertValidReadScope(s);
     return { scopes: normalizeReadScopes(ctx.core.config.namespace, input.read_scopes), caller };
   }
   if (input.namespace) {
     assertValidNamespace(input.namespace);
     return { scopes: [input.namespace], caller };
   }
-  const nonWildcard = caller.readScopes.filter(s => s !== '*');
-  if (nonWildcard.length > 0 && !caller.readScopes.some(s => s.endsWith('*'))) {
-    return { scopes: normalizeReadScopes(ctx.core.config.namespace, nonWildcard), caller };
+  if (caller.readScopes.length > 0) {
+    return { scopes: normalizeReadScopes(ctx.core.config.namespace, caller.readScopes), caller };
   }
   const fallback = caller.defaultNamespace ?? ctx.core.config.namespace;
   return { scopes: [fallback], caller };

@@ -1,6 +1,6 @@
-# Engram v2 — Remote Streamable HTTP MCP & Multi-Agent Setup Guide
+# Engram v3 — Remote Streamable HTTP MCP & Multi-Agent Setup Guide
 
-Engram v2 exposes a unified **Streamable HTTP MCP** endpoint (`/mcp`) alongside **OAuth 2.1** metadata and per-agent scoped credentials (`~/.engram/tokens.yaml`). Local agents keep using `stdio` (`engram mcp`) or local HTTP, while cloud agents (OpenAI Dots, Claude Duet, Grok Bot, Manus 2.0) connect securely over HTTPS.
+Engram v3 exposes a unified **Streamable HTTP MCP** endpoint (`/mcp`) alongside **OAuth 2.1** metadata and per-agent scoped credentials (`~/.engram/tokens.yaml`). Local agents keep using `stdio` (`engram mcp`) or local HTTP, while cloud agents connect securely over HTTPS.
 
 ---
 
@@ -49,13 +49,16 @@ printf "%s" "$TOKEN" | shasum -a 256
 
 ---
 
-## 2. Start the Engram v2 Server
+## 2. Start the Engram v3 Server
 
 ```bash
 export ENGRAM_PUBLIC_URL="https://engram.yourdomain.com"
 export ENGRAM_OAUTH_APPROVAL_SECRET="your-operator-approval-secret"
 engram serve --host 127.0.0.1 --port 3333
 ```
+
+For an intentional non-loopback bind, pass `--allowed-hosts engram.yourdomain.com`
+or set `ENGRAM_PUBLIC_URL` so DNS-rebinding protection knows the public host.
 
 Endpoints exposed:
 
@@ -64,10 +67,11 @@ Endpoints exposed:
 | `POST / GET / DELETE /mcp` | Streamable HTTP MCP (stateful sessions via `Mcp-Session-Id` + stateless fallback) |
 | `GET /.well-known/oauth-protected-resource` | RFC 9728 Protected Resource Metadata |
 | `GET /.well-known/oauth-authorization-server` | RFC 8414 Authorization Server Metadata (PKCE `S256`) |
-| `GET / POST /authorize` | OAuth 2.1 authorization endpoint (PKCE `S256`; **Fail-Closed `503`** on public URLs unless `ENGRAM_OAUTH_APPROVAL_SECRET` or explicit `ENGRAM_OAUTH_AUTO_APPROVE=1` is set) |
+| `GET / POST /authorize` | OAuth 2.1 authorization endpoint (PKCE `S256`; public, non-loopback, and DCR servers require `ENGRAM_OAUTH_APPROVAL_SECRET`) |
 | `POST /token` | OAuth 2.1 token exchange (`authorization_code` + PKCE `S256`, single-use rotating `refresh_token`, `client_credentials`); SHA-256 digests persisted in SQLite `oauth_tokens` across restarts |
 | `GET /api/health` | Liveness & version check (`auth` exempt) |
 | `GET /api/usage` | Per-tool and per-agent (`by_agent`) usage metrics |
+| `GET /api/metrics` | Prometheus metrics; requires wildcard read scope when authentication is enabled |
 | `POST /api/mutate`, `/api/link`, `/api/log`, `/api/handoff`, `/api/brief`, `/api/pin-rule` | HTTP write & orchestration endpoints (PolicyHook enforced) |
 
 ---

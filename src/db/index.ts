@@ -108,17 +108,24 @@ function runMigrations(db: DbAdapter, migrationFiles: readonly string[]): void {
       const known = new Set<string>(migrationFiles);
       const unknown = [...appliedFast].filter(n => !known.has(n));
       if (unknown.length > 0) {
-        log.warn('db_unknown_migrations', {
+        log.error('db_unknown_migrations', {
           unknown,
-          hint: 'This database has migrations from a newer Engram version; upgrade your CLI to avoid schema mismatch.',
+          hint: 'This database was opened by a newer Engram version. Upgrade this binary before writing.',
         });
+        throw new Error(
+          `Database contains unknown migrations (${unknown.join(', ')}). ` +
+          'Refusing to open it with an older Engram binary.'
+        );
       }
       if (migrationFiles.every(f => appliedFast.has(f))) {
         return;
       }
     }
-  } catch {
-    // Fall through to locked migration path
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('Database contains unknown migrations')) {
+      throw err;
+    }
+    // A missing/unreadable migration table is handled by the locked path.
   }
 
   // Serialized, atomic migration execution: BEGIN IMMEDIATE prevents concurrent
@@ -130,6 +137,13 @@ function runMigrations(db: DbAdapter, migrationFiles: readonly string[]): void {
       (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>)
         .map(r => r.name),
     );
+    const unknown = [...applied].filter(name => !migrationFiles.includes(name));
+    if (unknown.length > 0) {
+      throw new Error(
+        `Database contains unknown migrations (${unknown.join(', ')}). ` +
+        'Refusing to open it with an older Engram binary.'
+      );
+    }
     const insertMigration = db.prepare('INSERT INTO _migrations (name) VALUES (?)');
 
     for (const file of migrationFiles) {
@@ -180,6 +194,7 @@ export function initMainDb(config: Config): DatabaseConnection {
   const dbPath = path.join(config.dataDir, config.dbFilename);
 
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(config.dataDir, 0o700); } catch { /* best-effort on non-POSIX filesystems */ }
 
   const db = openDatabase(dbPath);
   // periphery-16: keep memory DB files owner-only on POSIX
@@ -221,6 +236,7 @@ export function initVecDb(config: Config): DatabaseConnection {
   const dbPath = path.join(config.dataDir, config.vecDbFilename);
 
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(config.dataDir, 0o700); } catch { /* best-effort on non-POSIX filesystems */ }
 
   const db = openDatabase(dbPath);
   // periphery-16: keep memory DB files owner-only on POSIX

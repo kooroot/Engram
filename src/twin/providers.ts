@@ -333,7 +333,7 @@ export function extractCodexCli(opts: ExtractCodexCliOptions): Extraction {
     return runCodex(tmpDir, opts);
   } finally {
     // Always clean up — schema + output files would otherwise accumulate
-    // one /tmp/engram-codex-XXX dir per Stop hook firing.
+    // one /tmp/engram-codex-XXX dir per SessionEnd autosave.
     try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 }

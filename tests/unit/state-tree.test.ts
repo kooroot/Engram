@@ -404,7 +404,7 @@ describe('StateTree - Edge Operations', () => {
     expect(node!.properties).toEqual({ a: 1, b: 2 });
   });
 
-  it('auto-merges via high-overlap multi-token subset and keeps canonical existing name', () => {
+  it('keeps a high-overlap subset distinct from the canonical name', () => {
     const first = stateTree.mutate([
       { op: 'create', type: 'project', name: 'engram twin', summary: 'original' },
     ]);
@@ -414,15 +414,10 @@ describe('StateTree - Edge Operations', () => {
       { op: 'create', type: 'project', name: 'Engram Twin Mode', properties: { mode: 'twin' } },
     ]);
 
-    expect(second.results[0].auto_merged).toBe(true);
-    expect(second.results[0].matched_by).toBe('substring');
-    expect(second.results[0].node_id).toBe(firstId);
-    expect(second.results[0].requested_name).toBe('Engram Twin Mode');
-
-    const node = stateTree.getNode(firstId);
-    // Canonical existing name is preserved
-    expect(node!.name).toBe('engram twin');
-    expect(node!.properties).toEqual({ mode: 'twin' });
+    expect(second.results[0].auto_merged).toBeUndefined();
+    expect(second.results[0].node_id).not.toBe(firstId);
+    expect(stateTree.getNode(firstId)?.properties).toEqual({});
+    expect(stateTree.getNode(second.results[0].node_id)?.properties).toEqual({ mode: 'twin' });
   });
 
   it('allows same name across different types (type gate)', () => {

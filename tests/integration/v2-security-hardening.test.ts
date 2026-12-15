@@ -412,7 +412,7 @@ describe('v2.0.1 Security & Ops Hardening', () => {
     }
   });
 
-  it('4. validates redirect_uris strictly on POST /register and enforces maxDynamicClients & maxPendingAuth caps', async () => {
+  it('4. validates redirect_uris and evicts abandoned registrations/consents at capacity', async () => {
     // Unit-check URI validator directly
     expect(isAllowedRedirectUri('https://chatgpt.com/cb')).toBe(true);
     expect(isAllowedRedirectUri('http://127.0.0.1:4321/callback')).toBe(true);
@@ -460,24 +460,37 @@ describe('v2.0.1 Security & Ops Hardening', () => {
       });
       expect(r2.status).toBe(201);
 
-      // 3rd registration exceeds maxDynamicClients=2 -> 429
+      // A third unapproved registration evicts the oldest abandoned client.
       const r3 = await fetch(`${srv.baseUrl}/register`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ client_name: 'c3', redirect_uris: ['https://c3.example.com/cb'] }),
       });
-      expect(r3.status).toBe(429);
-      const r3Json = await r3.json() as { error: string };
-      expect(r3Json.error).toBe('too_many_clients');
+      expect(r3.status).toBe(201);
+      const c3 = await r3.json() as { client_id: string };
 
-      // Pending consents cap (maxPendingAuth=2) -> 3rd returns 429
-      const challenge = pkceChallenge('verifier-abcdefghijklmnopqrstuvwxyz123456');
-      const authUrl = `${srv.baseUrl}/authorize?response_type=code&client_id=${c1.client_id}`
+      const evictedUrl = `${srv.baseUrl}/authorize?response_type=code&client_id=${c1.client_id}`
         + `&redirect_uri=${encodeURIComponent('https://c1.example.com/cb')}`
+        + `&code_challenge=${pkceChallenge('verifier-abcdefghijklmnopqrstuvwxyz123456')}&code_challenge_method=S256`;
+      expect((await fetch(evictedUrl)).status).toBe(400);
+
+      // Pending consent capacity evicts the oldest request instead of blocking onboarding.
+      const challenge = pkceChallenge('verifier-abcdefghijklmnopqrstuvwxyz123456');
+      const authUrl = `${srv.baseUrl}/authorize?response_type=code&client_id=${c3.client_id}`
+        + `&redirect_uri=${encodeURIComponent('https://c3.example.com/cb')}`
         + `&code_challenge=${challenge}&code_challenge_method=S256`;
+      const first = await fetch(authUrl);
+      const firstNonce = (await first.text()).match(/name="nonce" value="([^"]+)"/)?.[1];
+      expect(first.status).toBe(200);
       expect((await fetch(authUrl)).status).toBe(200);
       expect((await fetch(authUrl)).status).toBe(200);
-      expect((await fetch(authUrl)).status).toBe(429);
+      const staleConsent = await fetch(`${srv.baseUrl}/authorize`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ nonce: firstNonce!, decision: 'deny' }),
+        redirect: 'manual',
+      });
+      expect(staleConsent.status).toBe(400);
     } finally {
       await srv.stop();
       await core.closeAsync();

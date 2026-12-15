@@ -797,16 +797,21 @@ describe('runAutosave', () => {
     expect(report.created).toBe(0);
   });
 
-  it('skips when transcript is too large (cost guard)', async () => {
+  it('extracts only the bounded tail when a transcript is large', async () => {
     fs.writeFileSync(transcriptPath, 'A'.repeat(5000));
+    let received = '';
     const report = await runAutosave({
       core: engram, transcriptPath, provider: 'anthropic',
-      extractFn: async () => { throw new Error('should not be called'); },
+      extractFn: async transcript => {
+        received = transcript;
+        return { items: [] };
+      },
       minTranscriptBytes: 100,
       maxTranscriptBytes: 1000,
     });
-    expect(report.skipped).toBe(1);
-    expect(report.skipReason).toBe('too_large');
+    expect(report.skipped).toBe(0);
+    expect(report.truncated).toBe(true);
+    expect(received).toHaveLength(1000);
     expect(report.created).toBe(0);
   });
 

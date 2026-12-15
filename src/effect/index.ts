@@ -1,5 +1,5 @@
 /**
- * Effect v4 service layer for Engram v2 (plan §3.1, §3.4, Phase 3 & Phase 4).
+ * Effect v4 service layer for Engram v3.
  *
  * Exposes `EngramService`, `PolicyHook`, and `ToolRegistry` as typed Effect
  * services so Engram can be imported directly into an `agent-hub` monorepo

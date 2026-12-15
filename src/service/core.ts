@@ -10,11 +10,10 @@ import { UsageLog } from '../db/usage-log.js';
 import { IdempotencyStore } from '../db/idempotency.js';
 import { HandoffStore } from '../db/handoffs.js';
 import { EngineCache } from '../engine/cache.js';
-import { cosineSimilarity } from '../engine/dedup-scan.js';
 import type { EmbeddingProvider } from '../embeddings/index.js';
 import { metrics, safeNamespaceLabel } from '../metrics.js';
 import { log } from '../logger.js';
-import { buildNodeEmbedText, makeEmbeddingLookup, resolveEmbeddingProvider } from './embeddings.js';
+import { buildNodeEmbedText, resolveEmbeddingProvider } from './embeddings.js';
 
 /**
  * Checkpoint + truncate the WAL so the `-wal` sidecar doesn't accumulate across
@@ -83,7 +82,11 @@ export function createEngramCore(
   // BUG-A fix: Pass dimension from provider or config
   const dim = embeddingProvider?.dimension ?? config.embedding.dimension;
   const vectorStore = new VectorStore(vecDb.db, dim, ns);
-  const cache = new EngineCache(config.cache);
+  const dataVersionStmt = mainDb.db.prepare('PRAGMA data_version');
+  const cache = new EngineCache(config.cache, () => {
+    const row = dataVersionStmt.get() as Record<string, unknown> | undefined;
+    return Number(row?.['data_version'] ?? 0);
+  });
   const usageLog = new UsageLog(mainDb.db);
   const idempotencyStore = new IdempotencyStore(mainDb.db);
   const handoffStore = new HandoffStore(mainDb.db);
@@ -97,12 +100,28 @@ export function createEngramCore(
   } catch {
     // sqlite-vec not available — vector search disabled, graph queries still work
   }
+  const storedVectorDimension = vectorStore.tableDimension();
+  if (vecLoaded && storedVectorDimension !== null && storedVectorDimension !== dim) {
+    vectorStore.disableVec();
+    vecLoaded = false;
+    log.error('vector_dimension_mismatch', {
+      configured: dim,
+      stored: storedVectorDimension,
+      vecDb: config.vecDbFilename,
+      hint: 'Restore the configured embedding dimension or rebuild the vector database before re-embedding.',
+    });
+  }
 
   function wireAutoEmbed(
     targetStateTree: StateTree,
     targetVectorStore: VectorStore,
     targetNs: string,
   ): void {
+    targetStateTree.onMutate((nodeIds) => {
+      for (const nodeId of nodeIds) cache.invalidateNode(nodeId);
+      cache.invalidateNamespace(targetNs);
+    });
+
     // storage-05: ALWAYS remove stale vectors synchronously when nodes are deleted,
     // archived, or merged — even when embeddingProvider is disabled or auto-embed is off.
     targetStateTree.onMutate((nodeIds) => {
@@ -136,62 +155,15 @@ export function createEngramCore(
         const embeddings = await embeddingProvider.embedBatch(pending.map(p => p.text));
         for (let i = 0; i < pending.length; i++) {
           const p = pending[i];
-          targetVectorStore.removeBySource('node', p.nodeId);
-          targetVectorStore.store({
+          const live = targetStateTree.getNode(p.nodeId);
+          if (!live || live.archived || buildNodeEmbedText(live) !== p.text) continue;
+          targetVectorStore.replaceBySource({
             source_type: 'node',
             source_id: p.nodeId,
             text: p.text,
-            embedding: embeddings[i],
+            embedding: embeddings[i]!,
           });
           metrics.embeddings.inc({ namespace: safeNamespaceLabel(targetNs) });
-        }
-
-        // ── Post-hoc Tier 2 semantic dedup ──
-        if (config.dedup.semanticAutoMerge) {
-          const getEmb = makeEmbeddingLookup(vecDb.db, targetNs);
-          const threshold = config.dedup.semanticThreshold;
-          for (const p of pending) {
-            const myNode = targetStateTree.getNode(p.nodeId);
-            if (!myNode || myNode.archived) continue;
-            const myEmb = getEmb(p.nodeId);
-            if (!myEmb) continue;
-            const candidates = targetVectorStore.search({
-              embedding: myEmb,
-              sourceType: 'node',
-              limit: 5,
-            });
-            for (const cand of candidates) {
-              if (cand.source_id === p.nodeId) continue;
-              const other = targetStateTree.getNode(cand.source_id);
-              if (!other || other.archived || other.type !== myNode.type) continue;
-              const otherEmb = getEmb(other.id);
-              if (!otherEmb) continue;
-              const cos = cosineSimilarity(myEmb, otherEmb);
-              if (cos < threshold) continue;
-
-              const pickOther =
-                other.confidence > myNode.confidence
-                || (other.confidence === myNode.confidence
-                  && (other.created_at ?? '') <= (myNode.created_at ?? ''));
-              const keep = pickOther ? other : myNode;
-              const discard = keep.id === other.id ? myNode : other;
-              try {
-                targetStateTree.mergeNodes(discard.id, keep.id);
-                log.info('post-hoc Tier 2 semantic merge', {
-                  namespace: targetNs,
-                  discarded: discard.id,
-                  kept: keep.id,
-                  cosine: cos,
-                });
-              } catch (err) {
-                log.warn('post-hoc Tier 2 merge failed', {
-                  namespace: targetNs,
-                  error: String(err),
-                });
-              }
-              break;
-            }
-          }
         }
       } catch (err) {
         metrics.embeddingFailures.inc({ namespace: safeNamespaceLabel(targetNs) }, pending.length);

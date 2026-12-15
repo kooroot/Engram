@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { VectorStore } from '../db/vector-store.js';
-import type { EmbeddingProvider } from '../embeddings/index.js';
+import type { EngramCore } from '../service.js';
 import { authorizeCaller } from '../policy/index.js';
 import {
   formatToolError,
@@ -13,7 +12,7 @@ const searchMemoryInputSchema = {
   query: z.string().max(1000).describe('Natural language search query'),
   source_type: z.enum(['node', 'event', 'edge_context', 'all']).default('all'),
   limit: z.number().min(1).max(20).default(5),
-  min_similarity: z.number().min(0).max(1).default(0.35),
+  min_similarity: z.number().min(0).max(1).default(0.5),
   include_text: z.boolean().default(true)
     .describe('Include embedded text in each result; set false to save tokens'),
   max_text_chars: z.number().min(50).max(2000).default(240)
@@ -38,8 +37,7 @@ export function registerSearchMemory(server: McpServer, ctx: ToolRuntimeContext)
         read_scopes: scopes,
       });
       return await runSearch(
-        ctx.core.vectorStore,
-        ctx.core.embeddingProvider,
+        ctx.core,
         input,
         scopes,
       );
@@ -50,8 +48,7 @@ export function registerSearchMemory(server: McpServer, ctx: ToolRuntimeContext)
 }
 
 async function runSearch(
-  vectorStore: VectorStore,
-  embeddingProvider: EmbeddingProvider | null,
+  core: EngramCore,
   input: {
     query: string;
     source_type: 'node' | 'event' | 'edge_context' | 'all';
@@ -62,13 +59,14 @@ async function runSearch(
   },
   scopes: readonly string[],
 ) {
+  const { vectorStore, embeddingProvider } = core;
   if (!embeddingProvider) {
     return {
       content: [{
         type: 'text' as const,
         text: JSON.stringify({
           results: [],
-          message: 'Embedding provider not configured. Set OPENAI_API_KEY or provide a custom provider.',
+          message: 'Embedding provider not configured. Set ENGRAM_EMBEDDING_PROVIDER and its provider-specific settings.',
         }),
       }],
     };
@@ -90,14 +88,23 @@ async function runSearch(
   const isMultiScope = scopes.length > 1 || scopes[0] !== vectorStore.ns;
   const results = vectorStore.search({
     embedding,
-    limit: input.limit,
+    limit: Math.min(100, input.limit * 4),
     sourceType: input.source_type,
     namespaces: isMultiScope ? scopes : undefined,
   });
 
-  const filtered = results
+  const liveResults = results.filter(result => {
+    if (result.source_type !== 'node') return true;
+    const namespace = result.namespace ?? vectorStore.ns;
+    const node = core.forNamespace(namespace).stateTree.getNode(result.source_id);
+    if (node && !node.archived) return true;
+    core.forNamespace(namespace).vectorStore.removeBySource('node', result.source_id);
+    return false;
+  });
+
+  const filtered = liveResults
     .map(r => {
-      const similarity = 1 / (1 + r.distance);
+      const similarity = Math.max(0, Math.min(1, 1 - r.distance));
       const shaped: Record<string, unknown> = {
         id: r.id,
         source_type: r.source_type,
@@ -113,7 +120,8 @@ async function runSearch(
       }
       return shaped as { similarity: number };
     })
-    .filter(r => r.similarity >= input.min_similarity);
+    .filter(r => r.similarity >= input.min_similarity)
+    .slice(0, input.limit);
 
   return {
     content: [{

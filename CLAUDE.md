@@ -1,13 +1,13 @@
-# CLAUDE.md — Project Engram v2 Architecture & Engineering Guide
+# CLAUDE.md — Project Engram v3 Architecture & Engineering Guide
 
 ## Overview
 
-**Engram (`@kooroot/engram` v2)** is an AI-native persistent multi-agent memory hub built on a **State-Transition Knowledge Graph** (not files, not document RAG). It runs both as a standalone CLI/MCP package and as a composable Effect v4 library (`packages/engram`) for multi-agent orchestrators.
+**Engram (`@kooroot/engram` v3)** is an AI-native persistent multi-agent memory hub built on a **State-Transition Knowledge Graph** (not files, not document RAG). It runs both as a standalone CLI/MCP package and as a composable Effect v4 library for multi-agent orchestrators.
 
 ## Core Architecture (3-Tier Storage + Multi-Agent Hub)
 
 1. **Immutable Event Log (`events`)** — Append-only SHA-256 hash-chained ledger per namespace (`src/db/event-log.ts`). Tracks `agent_id`, `role`, and `task_id` (migration `013`).
-2. **Cognitive State Tree (`nodes`, `edges`, `node_history`, `nodes_fts`)** — Mutable "compiled truth" updated atomically via `mutate_state` / `link_entities` / `merge_nodes` with `BEGIN IMMEDIATE` locks, Tier 1 & Tier 2 dedup, conditional FTS5 triggers (`012`), and per-node history retention caps (`src/db/state-tree.ts`).
+2. **Cognitive State Tree (`nodes`, `edges`, `node_history`, `nodes_fts`)** — Mutable "compiled truth" updated atomically via `mutate_state` / `link_entities` / `merge_nodes` with `BEGIN IMMEDIATE` locks, exact-name write deduplication, review-only fuzzy/semantic suggestions, conditional FTS5 triggers (`012`), and per-node history retention caps (`src/db/state-tree.ts`).
 3. **Semantic Vector Store (`embeddings`, `vec_embeddings`)** — Separate SQLite file (`engram-vec.db`) backed by `sqlite-vec` with batched auto-embedding and skip-unchanged guard (`src/db/vector-store.ts`).
 4. **Multi-Agent Coordination (`idempotency_keys`, `task_handoffs`, `usage_log`, `oauth_tokens`, `oauth_dynamic_clients`)** — Namespace-scoped idempotency with SHA-256 payload verification (`src/db/idempotency.ts`, migrations `014` & `017`), structured cross-agent handoff packets (`src/db/handoffs.ts`), per-agent token usage attribution (`src/db/usage-log.ts`), and SQLite-persisted hashed OAuth 2.1 tokens with family reuse revocation & persisted DCR clients (`src/db/oauth-tokens.ts`, migrations `015` & `016`).
 
@@ -21,13 +21,13 @@
 | **Effect Service Layer** | `src/effect/index.ts` | `EngramService` (`Context.Service("engram/EngramService")`) + `ToolRegistry` (`Layer.merge` pluggable `ToolModule`s for external `hub_*` orchestrator tools). |
 | **MCP Tools (10)** | `src/tools/*` | 7 core tools (`get_context`, `mutate_state`, `link_entities`, `query_engram`, `search_memory`, `log_event`, `merge_nodes`) + 3 multi-agent tools (`engram_context_brief`, `engram_handoff_pack`, `engram_pin_rule`). |
 | **Core Service & Engine** | `src/service.ts`, `src/engine/*` | Multi-scope conflict resolution (`scopes.ts`), context & brief builders (`context-builder.ts`), batched BFS (`graph-traversal.ts`), idempotent decay (`maintenance.ts`), Tier 1/2 dedup (`dedup.ts`, `dedup-scan.ts`), scope-isolated LRU cache (`cache.ts`). |
-| **SQLite Driver** | `src/db/driver.ts`, `src/db/index.ts` | Zero-native-compile `DbAdapter`: `bun:sqlite` (primary, auto-configures macOS Homebrew `libsqlite3.dylib` for `sqlite-vec`) + `node:sqlite` fallback. Zero `better-sqlite3` dependency. |
+| **SQLite Driver** | `src/db/driver.ts`, `src/db/index.ts` | Zero-native-compile `DbAdapter`: `node:sqlite` on Node and `bun:sqlite` on Bun, with `sqlite-vec` loading for each runtime. |
 
 ## Development Commands
 
 ```bash
 bun run typecheck          # tsc -p tsconfig.typecheck.json --noEmit (src/ + tests/)
-bun run test               # bun test (all 26 unit + integration test files)
+bun run test               # bun test (all 29 unit + integration test files)
 bun run test:node          # npx vitest run (verify Node.js + node:sqlite compatibility)
 bun run build              # tsc + copy src/db/migrations -> dist/db/
 bun run bench              # run scripts/bench-perf.ts hot-path benchmarks

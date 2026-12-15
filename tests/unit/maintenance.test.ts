@@ -84,7 +84,7 @@ describe('runMaintenance — idempotent confidence decay (P5)', () => {
     expect(read(id).updated_at).toBe(before);
   });
 
-  it('applies cumulative decay per elapsed day across runs', () => {
+  it('caps delayed maintenance at one decay step per run', () => {
     const id = seedInactive(15);
     const after1 = (runMaintenance(db, 'default', CFG), read(id).confidence);
 
@@ -97,8 +97,8 @@ describe('runMaintenance — idempotent confidence decay (P5)', () => {
     const r = runMaintenance(db, 'default', CFG);
     expect(r.decayed).toBe(1);
     const after2 = read(id).confidence;
-    // One more decay of exactly factor^3 relative to the prior confidence.
-    expect(after2 / after1).toBeCloseTo(0.95 ** 3, 5);
+    // A long offline gap cannot collapse a durable memory in one pass.
+    expect(after2 / after1).toBeCloseTo(0.95, 5);
   });
 
   it('leaves recently-active nodes untouched (inactivity gate)', () => {

@@ -86,11 +86,11 @@ export class VectorStore {
     this.hasVecStmt = this.db.prepare(
       'SELECT 1 FROM vec_embeddings WHERE id = ? LIMIT 1'
     );
-    // Exact namespace-scoped distance queries using vec_distance_L2 over the
+    // Exact namespace-scoped cosine-distance queries over the
     // namespace-indexed `embeddings` table first (storage-06: prevents vec0's
     // global `k` cap from starving smaller namespaces).
     this.searchAllStmt = this.db.prepare(`
-      SELECT e.id, vec_distance_L2(v.embedding, ?) AS distance
+      SELECT e.id, vec_distance_cosine(v.embedding, ?) AS distance
       FROM embeddings e
       INNER JOIN vec_embeddings v ON v.id = e.id
       WHERE e.namespace = ?
@@ -98,7 +98,7 @@ export class VectorStore {
       LIMIT ?
     `);
     this.searchByTypeStmt = this.db.prepare(`
-      SELECT e.id, vec_distance_L2(v.embedding, ?) AS distance
+      SELECT e.id, vec_distance_cosine(v.embedding, ?) AS distance
       FROM embeddings e
       INNER JOIN vec_embeddings v ON v.id = e.id
       WHERE e.namespace = ?
@@ -112,6 +112,15 @@ export class VectorStore {
 
   get isVecEnabled(): boolean {
     return this.vecEnabled;
+  }
+
+  disableVec(): void {
+    this.vecEnabled = false;
+    this.insertVecStmt = null;
+    this.deleteVecStmt = null;
+    this.hasVecStmt = null;
+    this.searchAllStmt = null;
+    this.searchByTypeStmt = null;
   }
 
   get ns(): string {
@@ -151,6 +160,48 @@ export class VectorStore {
     });
     writeTxn.immediate();
 
+    return id;
+  }
+
+  /**
+   * Validate a replacement before changing the live index, then remove the
+   * previous rows and insert the new metadata/vector in one transaction.
+   */
+  replaceBySource(params: {
+    source_type: 'node' | 'event' | 'edge_context';
+    source_id: string;
+    text: string;
+    embedding: Float32Array | number[];
+  }): string {
+    const vec = params.embedding instanceof Float32Array
+      ? params.embedding
+      : new Float32Array(params.embedding);
+    if (vec.length !== this.dimension) {
+      throw new Error(
+        `Embedding dimension mismatch: expected ${this.dimension}, got ${vec.length}`
+      );
+    }
+
+    const id = ulid();
+    const buffer = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
+    const replaceTxn = this.db.transaction(() => {
+      const existing = this.getBySourceStmt.all(
+        params.source_type, params.source_id, this.namespace
+      ) as Array<{ id: string }>;
+      for (const row of existing) {
+        if (this.vecEnabled && this.deleteVecStmt) this.deleteVecStmt.run(row.id);
+        this.deleteEmbeddingStmt.run(row.id, this.namespace);
+      }
+      this.insertEmbeddingStmt.run({
+        id,
+        source_type: params.source_type,
+        source_id: params.source_id,
+        text: params.text,
+        namespace: this.namespace,
+      });
+      if (this.vecEnabled && this.insertVecStmt) this.insertVecStmt.run(id, buffer);
+    });
+    replaceTxn.immediate();
     return id;
   }
 
@@ -197,7 +248,6 @@ export class VectorStore {
    * INSERT and must rebuild the (namespace-shared) table rather than backfill.
    */
   tableDimension(): number | null {
-    if (!this.vecEnabled) return null;
     const row = this.db.prepare(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_embeddings'"
     ).get() as { sql: string | null } | undefined;
@@ -252,15 +302,25 @@ export class VectorStore {
         args.push(params.sourceType);
       }
       if (!isWildcard) {
-        const placeholders = nsList.map(() => '?').join(',');
-        whereParts.push(`e.namespace IN (${placeholders})`);
-        args.push(...nsList);
+        const clauses: string[] = [];
+        for (const scope of nsList) {
+          if (scope.endsWith('*')) {
+            const prefix = scope.slice(0, -1)
+              .replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+            clauses.push(`e.namespace LIKE ? ESCAPE '\\'`);
+            args.push(`${prefix}%`);
+          } else {
+            clauses.push('e.namespace = ?');
+            args.push(scope);
+          }
+        }
+        whereParts.push(`(${clauses.join(' OR ')})`);
       }
       args.push(limit);
 
       const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
       const rows = this.db.prepare(`
-        SELECT e.id, vec_distance_L2(v.embedding, ?) AS distance,
+        SELECT e.id, vec_distance_cosine(v.embedding, ?) AS distance,
                e.source_type, e.source_id, e.text, e.namespace
         FROM embeddings e
         INNER JOIN vec_embeddings v ON v.id = e.id

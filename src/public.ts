@@ -1,5 +1,5 @@
 /**
- * Public library entrypoint for `@kooroot/engram` v2.
+ * Public library entrypoint for `@kooroot/engram` v3.
  *
  * Safe to import directly as a standalone npm package or as `packages/engram`
  * inside a Bun + Effect v4 monorepo (no CLI side effects).

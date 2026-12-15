@@ -31,15 +31,24 @@ interface CachedContext {
 export class EngineCache {
   private contextCache: Map<string, CachedContext>;
   private config: CacheConfig;
+  private readonly readDataVersion?: () => number;
+  private dataVersion: number | null = null;
 
-  constructor(config: Partial<CacheConfig> = {}) {
+  constructor(config: Partial<CacheConfig> = {}, readDataVersion?: () => number) {
     this.config = { ...DEFAULT_CACHE_CONFIG, ...config };
     this.contextCache = new Map();
+    this.readDataVersion = readDataVersion;
+    if (readDataVersion) this.dataVersion = readDataVersion();
   }
 
   // ─── Context Cache ───────────────────────────────────────
 
   getContext(key: string): string | null {
+    if (this.readDataVersion) {
+      const current = this.readDataVersion();
+      if (this.dataVersion !== null && current !== this.dataVersion) this.contextCache.clear();
+      this.dataVersion = current;
+    }
     const cached = this.contextCache.get(key);
     if (!cached) {
       metrics.cacheMisses.inc({ kind: 'context' });

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -205,7 +206,13 @@ function checkDataDir(dataDir: string): CheckResult {
     } catch {
       return { status: 'fail', label: 'data directory', detail: `${dataDir} not writable`, fix: `chmod u+w ${dataDir}` };
     }
-    return { status: 'ok', label: 'data directory', detail: `${dataDir} (writable)` };
+    const exposed = (stat.mode & 0o077) !== 0;
+    return {
+      status: exposed ? 'warn' : 'ok',
+      label: 'data directory',
+      detail: `${dataDir} (writable, mode ${(stat.mode & 0o777).toString(8)})`,
+      ...(exposed ? { fix: `chmod 700 ${dataDir}` } : {}),
+    };
   } catch {
     return {
       status: 'warn',
@@ -285,15 +292,61 @@ function checkMemoryHealth(dataDir: string, namespace: string, dbFilename: strin
         fix: 'Restore from a clean backup (`engram restore`) or run SQLite `.recover`.',
       };
     }
-    const evLog = new EventLog(db, namespace);
-    const chain = evLog.verifyIntegrity();
-    if (!chain.valid) {
+    const ftsMismatch = (db.prepare(`
+      SELECT COUNT(*) AS n
+      FROM (
+        SELECT n.rowid
+        FROM nodes n
+        LEFT JOIN nodes_fts f ON f.rowid = n.rowid
+        WHERE n.archived = 0 AND (
+          f.rowid IS NULL OR f.id IS NOT n.id OR f.namespace IS NOT n.namespace
+          OR f.name IS NOT n.name OR f.type IS NOT n.type
+          OR f.summary IS NOT COALESCE(n.summary, '') OR f.properties IS NOT n.properties
+        )
+        UNION ALL
+        SELECT f.rowid
+        FROM nodes_fts f
+        LEFT JOIN nodes n ON n.rowid = f.rowid
+        WHERE n.rowid IS NULL OR n.archived != 0
+      )
+    `).get() as { n: number }).n;
+    if (ftsMismatch !== 0) {
       return {
-        status: 'warn',
-        label: 'memory health',
-        detail: `event checksum chain mismatch at event #${chain.brokenAt} (namespace=${namespace})`,
-        fix: 'Inspect recent imports/edits or verify backups.',
+        status: 'fail', label: 'memory health',
+        detail: `FTS index mismatch (${ftsMismatch} missing, stale, or divergent row(s))`,
+        fix: 'Restore a clean backup or rebuild the FTS index from active nodes.',
       };
+    }
+
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const migrationsDir = path.resolve(here, '..', 'db', 'migrations');
+    const known = new Set(fs.readdirSync(migrationsDir).filter(name => name.endsWith('.sql')));
+    const applied = new Set(
+      (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>).map(row => row.name)
+    );
+    const unknown = [...applied].filter(name => !known.has(name));
+    const pending = [...known].filter(name => !applied.has(name));
+    if (unknown.length || pending.length) {
+      return {
+        status: 'fail', label: 'memory health',
+        detail: `migration mismatch (unknown=${unknown.join(',') || 'none'}, pending=${pending.join(',') || 'none'})`,
+        fix: 'Use the Engram binary that owns this database schema.',
+      };
+    }
+
+    const eventNamespaces = (db.prepare('SELECT DISTINCT namespace FROM events').all() as Array<{ namespace: string }>)
+      .map(row => row.namespace);
+    if (eventNamespaces.length === 0) eventNamespaces.push(namespace);
+    for (const eventNamespace of eventNamespaces) {
+      const chain = new EventLog(db, eventNamespace).verifyIntegrity();
+      if (!chain.valid) {
+        return {
+          status: 'warn',
+          label: 'memory health',
+          detail: `event checksum chain mismatch at event #${chain.brokenAt} (namespace=${eventNamespace})`,
+          fix: 'Inspect recent imports/edits or verify backups.',
+        };
+      }
     }
   } catch (err) {
     return {
@@ -354,6 +407,67 @@ function checkAgentInstructions(): CheckResult {
   };
 }
 
+function checkLifecycleHooks(): CheckResult {
+  const configs = [
+    path.join(os.homedir(), '.claude', 'settings.json'),
+    path.join(os.homedir(), '.codex', 'hooks.json'),
+    path.join(os.homedir(), '.gemini', 'settings.json'),
+  ];
+  let configured = 0;
+  const legacy: string[] = [];
+  const missingScripts: string[] = [];
+  const missingBinaries: string[] = [];
+  for (const configPath of configs) {
+    if (!fs.existsSync(configPath)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+        hooks?: Record<string, Array<{ hooks?: Array<{ command?: string }> }>>;
+      };
+      for (const [event, groups] of Object.entries(parsed.hooks ?? {})) {
+        for (const group of groups ?? []) {
+          for (const hook of group.hooks ?? []) {
+            const command = hook.command ?? '';
+            if (!command.includes('engram') && !command.includes('.engram/')) continue;
+            configured++;
+            if (event === 'Stop' && command.includes('autosave')) legacy.push(configPath);
+            const match = command.match(/^node\s+(?:"([^"]+)"|'([^']+)'|(\S+))/);
+            const script = match?.[1] ?? match?.[2] ?? match?.[3];
+            if (script?.endsWith('.mjs')) {
+              if (!fs.existsSync(script)) {
+                missingScripts.push(script);
+              } else {
+                const body = fs.readFileSync(script, 'utf8');
+                const binLiteral = body.match(/const ENGRAM_BIN = ("(?:[^"\\]|\\.)*");/s)?.[1];
+                if (binLiteral) {
+                  const bin = JSON.parse(binLiteral) as string;
+                  if (path.isAbsolute(bin) && !fs.existsSync(bin)) missingBinaries.push(bin);
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      return {
+        status: 'warn', label: 'lifecycle hooks',
+        detail: `could not parse ${configPath}`,
+        fix: 'Fix the hook configuration JSON and run `engram onboard` again.',
+      };
+    }
+  }
+  if (legacy.length || missingScripts.length || missingBinaries.length) {
+    return {
+      status: 'warn', label: 'lifecycle hooks',
+      detail: `${legacy.length} legacy per-turn autosave hook(s), ${missingScripts.length} missing script(s), ${missingBinaries.length} missing Engram binary target(s)`,
+      fix: 'Run `engram onboard` to install SessionEnd autosave hooks.',
+    };
+  }
+  return {
+    status: 'ok', label: 'lifecycle hooks',
+    detail: configured > 0 ? `${configured} configured hook handler(s) validated` : 'not installed (optional)',
+  };
+}
+
 async function checkMcpClientRegistration(client: { binary: string; label: string }): Promise<CheckResult> {
   const hasCli = await hasCommand(client.binary);
   if (!hasCli) {
@@ -408,56 +522,7 @@ function findNativeModuleDir(name: string, fromDir: string): string | null {
   }
 }
 
-async function runCommand(cmd: string, args: string[], cwd: string): Promise<boolean> {
-  return new Promise(resolve => {
-    console.log(chalk.dim(`  $ cd ${cwd}`));
-    console.log(chalk.dim(`  $ ${cmd} ${args.join(' ')}`));
-    const child = spawn(cmd, args, { cwd, stdio: 'inherit' });
-    child.on('error', () => resolve(false));
-    child.on('close', code => resolve(code === 0));
-  });
-}
-
-// Probes bindings in a fresh child process so parent's module cache doesn't hide a freshly-built .node
-async function probeBindingsInChild(fromDir: string): Promise<boolean> {
-  return new Promise(resolve => {
-    const script = `
-      (async () => {
-        try {
-          const { openDatabase } = await import('./dist/db/driver.js');
-          const db = openDatabase(':memory:');
-          db.exec('CREATE VIRTUAL TABLE fts_check USING fts5(content)');
-          db.close();
-          process.exit(0);
-        } catch { process.exit(1); }
-      })();
-    `;
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
-      stdio: 'ignore',
-      cwd: fromDir,
-    });
-    child.on('error', () => resolve(false));
-    child.on('exit', code => resolve(code === 0));
-  });
-}
-
-async function attemptAutoFix(): Promise<boolean> {
-  const pkgDir = getPackageDir();
-  console.log(chalk.bold('\n  Attempting auto-fix for sqlite-vec extension…\n'));
-
-  const vecDir = findNativeModuleDir('sqlite-vec', pkgDir);
-  if (vecDir) {
-    console.log(chalk.dim(`  Found sqlite-vec at ${vecDir}`));
-    const hasNpm = await hasCommand('npm');
-    if (hasNpm) {
-      await runCommand('npm', ['install', '--no-save'], vecDir);
-    }
-  }
-  return probeBindingsInChild(pkgDir);
-}
-
 export interface DoctorOptions {
-  fix?: boolean;
   quiet?: boolean;
   remote?: boolean;
   url?: string;
@@ -502,9 +567,18 @@ async function checkRemoteAuth(dataDir: string): Promise<CheckResult[]> {
   }
 
   const publicUrl = process.env['ENGRAM_PUBLIC_URL'];
-  if (publicUrl && isPublicNonLoopbackUrl(publicUrl)) {
-    const hasApprovalSecret = Boolean(process.env['ENGRAM_OAUTH_APPROVAL_SECRET']);
-    const hasAutoApprove = process.env['ENGRAM_OAUTH_AUTO_APPROVE'] === '1';
+  const hasApprovalSecret = Boolean(process.env['ENGRAM_OAUTH_APPROVAL_SECRET']);
+  const hasAutoApprove = process.env['ENGRAM_OAUTH_AUTO_APPROVE'] === '1';
+  const hasDynamicRegistration = process.env['ENGRAM_OAUTH_DYNAMIC_REGISTRATION'] === '1';
+  if (hasAutoApprove && hasDynamicRegistration) {
+    checks.push({
+      status: 'fail',
+      label: 'oauth approval guard',
+      detail: 'Dynamic registration cannot be combined with automatic approval',
+      fix: 'Disable ENGRAM_OAUTH_AUTO_APPROVE and configure ENGRAM_OAUTH_APPROVAL_SECRET.',
+    });
+  }
+  if (publicUrl && isPublicNonLoopbackUrl(publicUrl) && !(hasAutoApprove && hasDynamicRegistration)) {
     if (!hasApprovalSecret && !hasAutoApprove) {
       checks.push({
         status: 'fail',
@@ -655,6 +729,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
     results.push(await checkMcpClientRegistration(client));
   }
   results.push(checkAgentInstructions());
+  results.push(checkLifecycleHooks());
   results.push(checkMemoryHealth(config.dataDir, config.namespace, config.dbFilename));
 
   if (options.remote) {
@@ -670,30 +745,10 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
 
   console.log('');
 
-  // Auto-fix path: attemptAutoFix verifies success via a child process probe,
-  // so we don't need an in-process recheck (which can hit stale module caches).
-  if (options.fix && runtime.supported && bindingsResult.status === 'fail') {
-    const fixed = await attemptAutoFix();
-    console.log('');
-    if (fixed) {
-      console.log(chalk.green('  ✓ SQLite driver and extension verified.'));
-      console.log(chalk.dim('  Run `engram doctor` again (without --fix) to see the green check.'));
-      console.log('');
-      process.exitCode = 0;
-      return;
-    }
-    console.log(chalk.red('  Auto-fix did not succeed. Manual options:'));
-    console.log(chalk.cyan(`    bun install -g @kooroot/engram          # reinstall with Bun`));
-    console.log(chalk.cyan(`    brew install sqlite                     # macOS libsqlite3 for sqlite-vec`));
-    console.log('');
-    process.exitCode = 1;
-    return;
-  }
-
   if (fails > 0) {
     console.log(chalk.red(`${fails} fail${fails === 1 ? '' : 's'}, ${warns} warning${warns === 1 ? '' : 's'}.`));
     if (results.some(r => r.label === 'sqlite driver' && r.status === 'fail')) {
-      console.log(chalk.dim(`  Tip: re-run with engram doctor --fix or use ${RUNTIME_REQUIREMENTS}.`));
+      console.log(chalk.dim(`  Tip: reinstall Engram with ${RUNTIME_REQUIREMENTS}.`));
     }
     process.exitCode = 1;
   } else if (warns > 0) {

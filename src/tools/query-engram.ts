@@ -12,13 +12,13 @@ import {
 } from './context.js';
 
 const queryInputSchema = {
-  node_id: z.string().optional().describe('Direct node lookup by ID'),
-  node_name: z.string().optional().describe('Lookup by name'),
-  node_type: z.string().optional().describe('Filter by node type'),
+  node_id: z.string().min(1).max(128).optional().describe('Direct node lookup by ID'),
+  node_name: z.string().min(1).max(512).optional().describe('Lookup by name'),
+  node_type: z.string().min(1).max(64).optional().describe('Filter by node type'),
   task_id: z.string().max(128).optional().describe('Lookup nodes attributed to a specific task_id'),
   traverse: z.object({
-    from: z.string().describe('Starting node ID or name'),
-    predicates: z.array(z.string()).optional().describe('Filter by edge types'),
+    from: z.string().min(1).max(512).describe('Starting node ID or name'),
+    predicates: z.array(z.string().min(1).max(128)).max(32).optional().describe('Filter by edge types'),
     direction: z.enum(['outgoing', 'incoming', 'both']).default('both'),
     depth: z.number().min(1).max(5).default(1).describe('Traversal depth (1-5)'),
   }).optional().describe('Graph traversal parameters'),

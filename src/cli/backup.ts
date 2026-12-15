@@ -71,8 +71,6 @@ export interface CreateBackupOptions {
   label?: string;
   keep?: number;
   silent?: boolean;
-  /** Backup IDs that must NEVER be pruned during this call (e.g. the restore target). */
-  protectIds?: ReadonlySet<string>;
   /** Skip auto-pruning old backups during this call. */
   skipPrune?: boolean;
 }
@@ -98,11 +96,12 @@ function snapshotSqlite(db: DbAdapter, srcPath: string, destPath: string): void 
 export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): BackupEntry {
   const root = backupRootDir(core);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(root, 0o700); } catch { /* best-effort on non-POSIX filesystems */ }
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
   const dirName = opts.label ? `${ts}_${slug(opts.label)}` : ts;
   const targetDir = path.join(root, dirName);
-  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(targetDir, { mode: 0o700 });
 
   const main = path.join(core.config.dataDir, core.config.dbFilename);
   const vec  = path.join(core.config.dataDir, core.config.vecDbFilename);
@@ -144,7 +143,7 @@ export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): 
 
   if (!opts.skipPrune) {
     const keep = getKeep(opts);
-    const pruned = pruneOldBackups(core, keep, opts.protectIds);
+    const pruned = pruneOldBackups(core, keep);
     if (pruned > 0 && !opts.silent) {
       console.log(chalk.dim(`  ${pruned} old backup${pruned === 1 ? '' : 's'} pruned (keeping newest ${keep})`));
     }
@@ -156,6 +155,7 @@ export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): 
 export function listBackups(core: EngramCore): BackupEntry[] {
   const root = backupRootDir(core);
   if (!fs.existsSync(root)) return [];
+  try { fs.chmodSync(root, 0o700); } catch { /* best-effort */ }
 
   const entries: BackupEntry[] = [];
   for (const dir of fs.readdirSync(root)) {
@@ -163,6 +163,13 @@ export function listBackups(core: EngramCore): BackupEntry[] {
     let stat: fs.Stats;
     try { stat = fs.statSync(full); } catch { continue; }
     if (!stat.isDirectory()) continue;
+    try { fs.chmodSync(full, 0o700); } catch { /* best-effort */ }
+    try {
+      for (const name of fs.readdirSync(full)) {
+        const file = path.join(full, name);
+        if (fs.lstatSync(file).isFile()) fs.chmodSync(file, 0o600);
+      }
+    } catch { /* best-effort */ }
 
     let meta: BackupMeta;
     try {
@@ -183,7 +190,7 @@ export function listBackups(core: EngramCore): BackupEntry[] {
   return entries;
 }
 
-function pruneOldBackups(core: EngramCore, keep: number, protectIds?: ReadonlySet<string>): number {
+export function pruneOldBackups(core: EngramCore, keep = getKeep({}), protectIds?: ReadonlySet<string>): number {
   const all = listBackups(core);
   if (all.length <= keep) return 0;
   const toDelete = all.slice(keep).filter(entry => !protectIds?.has(entry.id));

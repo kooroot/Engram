@@ -19,6 +19,7 @@ import type { Node, Edge, Event } from './types/index.js';
 import { nodeFromRow, edgeFromRow, eventFromRow } from './types/index.js';
 import type { NodeRow, EdgeRow, EventRow } from './types/index.js';
 import { safeJsonParse } from './utils.js';
+import { z } from 'zod';
 
 export const EXPORT_VERSION = 1;
 
@@ -59,13 +60,17 @@ export function exportNamespace(core: EngramCore, opts: ExportOptions = {}): Exp
     )
     .all(ns) as NodeRow[];
 
-  const edgeRows = core.db
+  const includedNodeIds = new Set(nodeRows.map(row => row.id));
+
+  const edgeRows = (core.db
     .prepare(
       includeArchived
         ? 'SELECT * FROM edges WHERE namespace = ? ORDER BY created_at'
         : 'SELECT * FROM edges WHERE namespace = ? AND archived = 0 ORDER BY created_at'
     )
-    .all(ns) as EdgeRow[];
+    .all(ns) as EdgeRow[]).filter(
+      row => includedNodeIds.has(row.source_id) && includedNodeIds.has(row.target_id)
+    );
 
   const eventRows = includeEvents
     ? (core.db
@@ -86,6 +91,8 @@ export function exportNamespace(core: EngramCore, opts: ExportOptions = {}): Exp
         }>)
     : [];
 
+  const filteredHistoryRows = historyRows.filter(row => includedNodeIds.has(row.node_id));
+
   return {
     version: EXPORT_VERSION,
     namespace: ns,
@@ -93,7 +100,7 @@ export function exportNamespace(core: EngramCore, opts: ExportOptions = {}): Exp
     nodes: nodeRows.map(nodeFromRow),
     edges: edgeRows.map(edgeFromRow),
     events: eventRows.map(eventFromRow),
-    history: historyRows.map(r => ({
+    history: filteredHistoryRows.map(r => ({
       node_id: r.node_id,
       version: r.version,
       properties: safeJsonParse(r.properties),
@@ -126,6 +133,29 @@ export interface ImportResult {
 }
 
 const VALID_IMPORT_STRATEGIES = new Set(['skip', 'overwrite', 'merge', 'reassign']);
+const MAX_IMPORT_ROWS = 100_000;
+const idSchema = z.string().min(1).max(128);
+const importBundleSchema = z.object({
+  version: z.literal(EXPORT_VERSION),
+  namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_\-.:]+$/),
+  exported_at: z.string().min(1).max(64),
+  nodes: z.array(z.object({
+    id: idSchema, type: z.string().min(1).max(64), name: z.string().min(1).max(512),
+  }).passthrough()).max(MAX_IMPORT_ROWS),
+  edges: z.array(z.object({
+    id: idSchema, source_id: idSchema, target_id: idSchema,
+    predicate: z.string().min(1).max(128),
+  }).passthrough()).max(MAX_IMPORT_ROWS),
+  events: z.array(z.object({
+    id: z.number().int().positive(), timestamp: z.string().min(1).max(64),
+    type: z.string().min(1).max(64), source: z.string().min(1).max(64),
+    content: z.record(z.unknown()),
+  }).passthrough()).max(MAX_IMPORT_ROWS),
+  history: z.array(z.object({
+    node_id: idSchema, version: z.number().int().positive(),
+    properties: z.record(z.unknown()), timestamp: z.string().min(1).max(64),
+  }).passthrough()).max(MAX_IMPORT_ROWS),
+}).strict();
 
 /**
  * Import a previously-exported bundle into a namespace.
@@ -140,9 +170,8 @@ export function importBundle(
   bundle: ExportBundle,
   opts: ImportOptions = {},
 ): ImportResult {
-  if (!bundle || typeof bundle !== 'object' || bundle.version !== EXPORT_VERSION) {
-    throw new Error(`Unsupported export version: ${bundle?.version} (expected ${EXPORT_VERSION})`);
-  }
+  const parsed = importBundleSchema.safeParse(bundle);
+  if (!parsed.success) throw new Error(`Invalid export bundle: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`);
 
   const targetNs = opts.targetNamespace ?? bundle.namespace;
   const strategy = opts.conflictStrategy ?? 'skip';
@@ -227,37 +256,63 @@ export function importBundle(
     'SELECT 1 FROM node_history WHERE node_id = ? AND version = ? AND namespace = ? LIMIT 1'
   );
 
-  const eventExistsStmt = core.db.prepare('SELECT 1 FROM events WHERE id = ?');
+  const affectedNodeIds = new Set<string>();
 
   const txn = core.db.transaction(() => {
     // Pass 1: events FIRST so nodes/edges/history can remap event_id cleanly
     // under PRAGMA foreign_keys = ON even when importing into a brand-new DB.
     // Deduplicate existing events and chain checksums onto the namespace tail.
     const existingEvents = core.db
-      .prepare('SELECT id, timestamp, type, source, content, checksum FROM events WHERE namespace = ? ORDER BY id ASC')
+      .prepare(`SELECT id, timestamp, type, source, session_id, content, state_ref,
+                       checksum, agent_id, role, task_id
+                FROM events WHERE namespace = ? ORDER BY id ASC`)
       .all(targetNs) as Array<{
         id: number;
         timestamp: string;
         type: string;
         source: string;
+        session_id: string | null;
         content: string;
+        state_ref: string | null;
         checksum: string | null;
+        agent_id: string | null;
+        role: string | null;
+        task_id: string | null;
       }>;
 
     let prevChecksum = existingEvents.length > 0
       ? (existingEvents[existingEvents.length - 1]!.checksum ?? '')
       : '';
-    const existingEventSig = new Map<string, number>();
+    const eventSignature = (event: {
+      timestamp: string; type: string; source: string; session_id?: string | null;
+      content: string; state_ref?: string | null; agent_id?: string | null;
+      role?: string | null; task_id?: string | null;
+    }) => JSON.stringify([
+      event.timestamp, event.type, event.source, event.session_id ?? null,
+      event.content, event.state_ref ?? null, event.agent_id ?? null,
+      event.role ?? null, event.task_id ?? null,
+    ]);
+    const existingEventSig = new Map<string, number[]>();
     for (const ev of existingEvents) {
-      const sig = `${ev.timestamp}\0${ev.type}\0${ev.source}\0${ev.content}`;
-      if (!existingEventSig.has(sig)) existingEventSig.set(sig, ev.id);
+      const sig = eventSignature(ev);
+      const ids = existingEventSig.get(sig);
+      if (ids) ids.push(ev.id);
+      else existingEventSig.set(sig, [ev.id]);
     }
 
     const eventIdMap = new Map<number, number>();
+    const consumedEventSigs = new Map<string, number>();
     for (const event of bundle.events) {
       const contentStr = JSON.stringify(event.content);
-      const sig = `${event.timestamp}\0${event.type}\0${event.source}\0${contentStr}`;
-      const existingEvId = existingEventSig.get(sig);
+      const stateRefStr = event.state_ref ? JSON.stringify(event.state_ref) : null;
+      const sig = eventSignature({
+        ...event,
+        content: contentStr,
+        state_ref: stateRefStr,
+      });
+      const occurrence = consumedEventSigs.get(sig) ?? 0;
+      consumedEventSigs.set(sig, occurrence + 1);
+      const existingEvId = existingEventSig.get(sig)?.[occurrence];
       if (existingEvId !== undefined) {
         if (typeof event.id === 'number') eventIdMap.set(event.id, existingEvId);
         continue;
@@ -270,7 +325,7 @@ export function importBundle(
       const info = insertEvent.run(
         event.timestamp, event.type, event.source, event.session_id ?? null,
         contentStr,
-        event.state_ref ? JSON.stringify(event.state_ref) : null,
+        stateRefStr,
         chainedChecksum, targetNs,
         event.agent_id ?? null,
         event.role ?? null,
@@ -278,7 +333,6 @@ export function importBundle(
       );
       const newId = Number(info.lastInsertRowid);
       prevChecksum = chainedChecksum;
-      existingEventSig.set(sig, newId);
       if (typeof event.id === 'number') {
         eventIdMap.set(event.id, newId);
       }
@@ -289,7 +343,7 @@ export function importBundle(
       if (origId == null) return null;
       const mapped = eventIdMap.get(origId);
       if (mapped !== undefined) return mapped;
-      return eventExistsStmt.get(origId) ? origId : null;
+      return null;
     };
 
     // Pass 2: nodes
@@ -332,10 +386,19 @@ export function importBundle(
         node.task_id ?? null,
       );
       result.importedNodes++;
+      affectedNodeIds.add(destId);
     }
 
     // Pass 3: edges (remap source/target if reassigned)
     const findEdgeAnywhere = core.db.prepare('SELECT namespace FROM edges WHERE id = ?');
+    const findEdgeTriplet = core.db.prepare(
+      'SELECT id FROM edges WHERE source_id = ? AND predicate = ? AND target_id = ? AND namespace = ?'
+    );
+    const updateExistingTriplet = core.db.prepare(`
+      UPDATE edges SET properties = ?, confidence = ?, updated_at = ?, version = ?,
+        archived = ?, event_id = ?, source_agent = ?, task_id = ?
+      WHERE id = ? AND namespace = ?
+    `);
     for (const edge of bundle.edges) {
       const srcId = idMap.get(edge.source_id) ?? edge.source_id;
       const tgtId = idMap.get(edge.target_id) ?? edge.target_id;
@@ -351,6 +414,19 @@ export function importBundle(
         }
       }
 
+      const triplet = findEdgeTriplet.get(srcId, edge.predicate, tgtId, targetNs) as { id: string } | undefined;
+      if (strategy === 'overwrite' && triplet && triplet.id !== edgeId) {
+        const edgeRun = updateExistingTriplet.run(
+          JSON.stringify(edge.properties ?? {}), edge.confidence, edge.updated_at,
+          edge.version, edge.archived ? 1 : 0, resolveEventId(edge.event_id),
+          edge.source_agent ?? null, edge.task_id ?? null, triplet.id, targetNs,
+        );
+        if (edgeRun.changes > 0) result.importedEdges++;
+        affectedNodeIds.add(srcId);
+        affectedNodeIds.add(tgtId);
+        continue;
+      }
+
       const edgeStmt = strategy === 'overwrite' ? upsertEdge : insertEdgeIgnore;
       const edgeRun = edgeStmt.run(
         edgeId, srcId, edge.predicate, tgtId,
@@ -361,6 +437,8 @@ export function importBundle(
         edge.task_id ?? null,
       );
       if (edgeRun.changes > 0) result.importedEdges++;
+      affectedNodeIds.add(srcId);
+      affectedNodeIds.add(tgtId);
     }
 
     // Pass 4: history (deduplicated by node_id + version + namespace)
@@ -376,5 +454,7 @@ export function importBundle(
   });
 
   txn.immediate();
+  core.cache.invalidateNamespace(targetNs);
+  core.stateTree.notifyExternalMutation([...affectedNodeIds]);
   return result;
 }

@@ -65,6 +65,7 @@ export class OAuthTokenStore {
   private readonly listClientsStmt: DbStatement;
   private readonly deleteClientMetaStmt: DbStatement;
   private readonly pruneClientsStmt: DbStatement;
+  private readonly oldestUnapprovedClientStmt: DbStatement;
   private readonly consumeRefreshTxn: (digestHex: string, now: number) => ConsumeRefreshResult;
 
   constructor(private readonly db: DbAdapter) {
@@ -105,6 +106,15 @@ export class OAuthTokenStore {
     this.pruneClientsStmt = db.prepare(
       'DELETE FROM oauth_dynamic_clients WHERE expires_at <= ?'
     );
+    this.oldestUnapprovedClientStmt = db.prepare(`
+      SELECT c.client_id
+      FROM oauth_dynamic_clients c
+      WHERE NOT EXISTS (
+        SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id
+      )
+      ORDER BY c.created_at ASC
+      LIMIT 1
+    `);
 
     // Atomic single-use consumption with family reuse detection (authz-06)
     this.consumeRefreshTxn = db.transaction((digestHex: string, now: number): ConsumeRefreshResult => {
@@ -191,18 +201,6 @@ export class OAuthTokenStore {
     return this.consumeRefreshTxn(tokenDigestHex, Date.now());
   }
 
-  /** Backward-compatible helper returning only the valid consumed token. */
-  consume(tokenDigestHex: string, kind: OAuthTokenKind): StoredOAuthToken | null {
-    if (kind === 'refresh') {
-      const res = this.consumeRefresh(tokenDigestHex);
-      return res.status === 'ok' ? res.token : null;
-    }
-    const existing = this.get(tokenDigestHex, kind);
-    if (!existing) return null;
-    this.deleteStmt.run(tokenDigestHex);
-    return existing;
-  }
-
   revoke(tokenDigestHex: string): number {
     return this.deleteStmt.run(tokenDigestHex).changes;
   }
@@ -261,5 +259,12 @@ export class OAuthTokenStore {
 
   pruneExpiredDynamicClients(now: number = Date.now()): number {
     return this.pruneClientsStmt.run(now).changes;
+  }
+
+  deleteOldestUnapprovedDynamicClient(): string | null {
+    const row = this.oldestUnapprovedClientStmt.get() as { client_id: string } | undefined;
+    if (!row) return null;
+    this.deleteDynamicClient(row.client_id);
+    return row.client_id;
   }
 }

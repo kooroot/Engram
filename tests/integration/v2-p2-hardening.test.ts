@@ -103,7 +103,7 @@ describe('P2 Hardening, Storage Polish & DX', () => {
     }
   });
 
-  it('authz-09: enforces per-client pending consent cap so one client cannot exhaust global pool', async () => {
+  it('authz-09: evicts stale per-client consent so one client cannot exhaust the global pool', async () => {
     const core = createEngramCore({ dataDir: tmpDir }, { disableAutoEmbed: true });
     const REDIRECT = 'https://c.example/cb';
     const app = createApp(core, {
@@ -123,11 +123,20 @@ describe('P2 Hardening, Storage Polish & DX', () => {
         `http://127.0.0.1:3333/authorize?response_type=code&client_id=${cid}`
         + `&redirect_uri=${encodeURIComponent(REDIRECT)}&code_challenge=${challenge}&code_challenge_method=S256`;
 
-      // Client A hits its per-client cap (20) -> 21st returns 429
+      let firstNonce = '';
       for (let i = 0; i < 20; i++) {
-        expect((await app.request(urlFor('client-a'))).status).toBe(200);
+        const response = await app.request(urlFor('client-a'));
+        expect(response.status).toBe(200);
+        if (i === 0) firstNonce = (await response.text()).match(/name="nonce" value="([^"]+)"/)?.[1] ?? '';
       }
-      expect((await app.request(urlFor('client-a'))).status).toBe(429);
+      expect((await app.request(urlFor('client-a'))).status).toBe(200);
+
+      const staleConsent = await app.request('http://127.0.0.1:3333/authorize', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ nonce: firstNonce, decision: 'deny' }),
+      });
+      expect(staleConsent.status).toBe(400);
 
       // Client B is completely unaffected!
       expect((await app.request(urlFor('client-b'))).status).toBe(200);

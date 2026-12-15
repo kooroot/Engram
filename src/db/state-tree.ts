@@ -14,7 +14,7 @@ import type {
 import { nodeFromRow, edgeFromRow } from '../types/index.js';
 import { safeJsonParse } from '../utils.js';
 import { metrics, startTimer, safeNamespaceLabel } from '../metrics.js';
-import { normalizeName, makeProbeCached, matchProbes, type MatchReason } from '../engine/dedup.js';
+import { normalizeName } from '../engine/dedup.js';
 import { HISTORY_PRUNE_SQL } from '../engine/maintenance.js';
 import { resolveScopedNodes } from '../engine/scopes.js';
 import type { EventLog } from './event-log.js';
@@ -228,6 +228,11 @@ export class StateTree {
     this.onMutateCallbacks.push(callback);
   }
 
+  /** Notify indexes and caches after a caller commits direct SQL changes. */
+  notifyExternalMutation(nodeIds: readonly string[]): void {
+    this.fireCallbacks([...new Set(nodeIds)]);
+  }
+
   // ─── Node Operations ─────────────────────────────────────────
 
   getNode(id: string): Node | null {
@@ -275,7 +280,7 @@ export class StateTree {
    * Hydrate many nodes by id in a single query (namespace-scoped, active only).
    * Order is not guaranteed. Used by the get_context batched expansion to avoid
    * a per-neighbor point query (the former N+1). Prepared per call because the
-   * IN-list arity varies; re-preparing costs ~10µs (better-sqlite3 does NOT
+   * IN-list arity varies; re-preparing costs ~10µs (the SQLite drivers do NOT
    * cache statements by SQL string), which is noise on this path.
    */
   getNodesByIds(ids: string[], includeArchived: boolean = false): Node[] {
@@ -342,8 +347,22 @@ export class StateTree {
 
   private scopeWhere(scopes: readonly string[], col: string = 'namespace'): { clause: string; params: string[] } {
     if (scopes.includes('*')) return { clause: '1=1', params: [] };
-    const placeholders = scopes.map(() => '?').join(',');
-    return { clause: `${col} IN (${placeholders})`, params: [...scopes] };
+    const clauses: string[] = [];
+    const params: string[] = [];
+    for (const scope of scopes) {
+      if (scope.endsWith('*')) {
+        const prefix = scope.slice(0, -1)
+          .replace(/\\/g, '\\\\')
+          .replace(/%/g, '\\%')
+          .replace(/_/g, '\\_');
+        clauses.push(`${col} LIKE ? ESCAPE '\\'`);
+        params.push(`${prefix}%`);
+      } else {
+        clauses.push(`${col} = ?`);
+        params.push(scope);
+      }
+    }
+    return { clause: `(${clauses.join(' OR ')})`, params };
   }
 
   getNodeInScopes(id: string, scopes: readonly string[]): Node | null {
@@ -504,31 +523,28 @@ export class StateTree {
     const affectedNodeIds: string[] = [];
     const historyRowIds: Array<number | bigint> = []; // M8: track exact history rows to attach event_id to
 
-    // Phase 6a — auto-dedup bookkeeping
-    // Same-type candidate rows (id + name), scanned at most ONCE per type per
-    // batch. A batch of K creates used to run K full same-type SELECT * scans;
-    // now the first create of a type scans narrow columns and later creates
-    // reuse it (rows inserted by this batch are visible via batchInserted).
-    // Any update/delete op invalidates the cache: an in-batch rename or delete
-    // must be seen by subsequent creates exactly as the per-op re-scan did.
-    const batchCandidates = new Map<string, Array<{ id: string; name: string }>>();
-    const candidatesFor = (type: string): Array<{ id: string; name: string }> => {
-      let c = batchCandidates.get(type);
-      if (!c) {
-        c = this.dedupScanNamesStmt.all(type, this.namespace) as Array<{ id: string; name: string }>;
-        batchCandidates.set(type, c);
+    // Compare identity by type and normalized name only. Keep the index local
+    // to the write transaction so renames, deletes and concurrent writers agree.
+    const batchCandidates = new Map<string, Map<string, string>>();
+    const candidatesFor = (type: string) => {
+      let ids = batchCandidates.get(type);
+      if (!ids) {
+        ids = new Map();
+        const rows = this.dedupScanNamesStmt.all(type, this.namespace) as Array<{ id: string; name: string }>;
+        for (const row of rows) {
+          const key = normalizeName(row.name);
+          if (!ids.has(key)) ids.set(key, row.id);
+        }
+        batchCandidates.set(type, ids);
       }
-      return c;
+      return ids;
     };
-    // Tracks nodes created THIS batch so a later op in the same mutate() call can dedup into them.
-    // Without this, `mutate([create A, create A])` would silently insert two rows before the txn commits.
-    const batchInserted: Array<{ id: string; type: string; name: string; version: number }> = [];
     // Merge outcomes to append to the event log so the audit trail distinguishes
     // "agent asked for create, got a new node" from "agent asked for create, got silently merged".
     const autoMerges: Array<{
       requested_name: string;
       merged_into_id: string;
-      matched_by: 'exact' | 'substring' | 'jaccard';
+      matched_by: 'exact';
     }> = [];
     // Captured inside the transaction (the event is appended atomically now).
     let eventId = 0;
@@ -543,57 +559,11 @@ export class StateTree {
       for (const op of operations) {
         switch (op.op) {
           case 'create': {
-            // Auto-dedup: same-type scan for a normalized-name match before insert.
-            // Phase 6a — agents can't be trusted to always query before creating,
-            // so engram enforces "one concept, one node" here. Scans both the DB
-            // AND this batch's accumulated inserts (so intra-batch duplicates also merge).
-            // The incoming name is probed once; existing names hit the memoized
-            // probe cache, so steady-state cost per candidate is a string compare
-            // instead of normalize+tokenize regex work per row.
-            const incomingProbe = makeProbeCached(op.name);
-            const exactOnly = op.type === 'rule' || op.type === 'preference';
-
-            type BestCand = { id: string; reason: MatchReason; score: number };
-            let bestCand: BestCand | null = null;
-            const pickBetter = (current: BestCand | null, id: string, name: string): BestCand | null => {
-              const m = matchProbes(incomingProbe, makeProbeCached(name));
-              if (!m) return current;
-              if (exactOnly && m.reason !== 'exact') return current;
-              // At create-time, require exact match or high similarity (>= 0.65)
-              // so distinct concepts with partial token overlap don't silently clobber each other.
-              if (m.reason !== 'exact' && m.score < 0.65) return current;
-              if (
-                !current
-                || (m.reason === 'exact' && current.reason !== 'exact')
-                || (m.reason === current.reason && m.score > current.score)
-              ) {
-                return { id, reason: m.reason, score: m.score };
-              }
-              return current;
-            };
-
-            for (const cand of candidatesFor(op.type)) {
-              bestCand = pickBetter(bestCand, cand.id, cand.name);
-              if (bestCand?.reason === 'exact') break;
-            }
-            // Batch-internal scan: a same-batch earlier create of the same concept
-            // hasn't been committed yet when its type's candidate list was cached.
-            if (bestCand?.reason !== 'exact') {
-              for (const pending of batchInserted) {
-                if (pending.type !== op.type) continue;
-                bestCand = pickBetter(bestCand, pending.id, pending.name);
-                if (bestCand?.reason === 'exact') break;
-              }
-            }
-
-            let dedupMatch: { row: NodeRow; reason: MatchReason } | null = null;
-            if (bestCand) {
-              const row = this.getNodeByIdStmt.get(bestCand.id, this.namespace) as NodeRow | undefined;
-              if (row) dedupMatch = { row, reason: bestCand.reason };
-            }
-
-            if (dedupMatch) {
-              const existing = dedupMatch.row;
+            const candidates = candidatesFor(op.type);
+            const key = normalizeName(op.name);
+            const existingId = candidates.get(key);
+            if (existingId) {
+              const existing = this.getNodeByIdStmt.get(existingId, this.namespace) as NodeRow;
               const histResult = this.insertHistoryStmt.run({
                 node_id: existing.id,
                 version: existing.version,
@@ -605,14 +575,7 @@ export class StateTree {
               historyRowIds.push(histResult.lastInsertRowid);
               this.pruneHistory(existing.id);
 
-              // Merge policy (auto-merge at create-time) — INCOMING WINS on
-              // conflict. This is "update" semantic: the agent just asked for
-              // a create with these properties, treat it like update-or-insert.
-              // Contrast with StateTree.mergeNodes (retro consolidation) which
-              // uses "TARGET WINS" — the operator explicitly picked a canonical
-              // node and wants its data preserved. Two different operations,
-              // two different policies, both intentional. See ARCHITECTURE
-              // if you're tempted to "align" them.
+              // Exact-name creates update the existing record with incoming values.
               const currentProps = safeJsonParse(existing.properties);
               const mergedProps = { ...currentProps, ...(op.properties ?? {}) };
               const mergedConfidence = Math.max(existing.confidence ?? 0, op.confidence ?? 0);
@@ -635,7 +598,7 @@ export class StateTree {
                 node_id: existing.id,
                 version: newVersion,
                 auto_merged: true,
-                matched_by: dedupMatch.reason,
+                matched_by: 'exact',
                 ...(op.name !== existing.name ? { requested_name: op.name } : {}),
               };
               results.push(mergedResult);
@@ -643,12 +606,8 @@ export class StateTree {
               autoMerges.push({
                 requested_name: op.name,
                 merged_into_id: existing.id,
-                matched_by: dedupMatch.reason,
+                matched_by: 'exact',
               });
-              // Keep batch-internal view consistent if this existing row was itself
-              // inserted earlier in the same batch.
-              const batchIdx = batchInserted.findIndex(p => p.id === existing.id);
-              if (batchIdx >= 0) batchInserted[batchIdx]!.version = newVersion;
               break;
             }
 
@@ -668,7 +627,7 @@ export class StateTree {
             });
             results.push({ op: 'create', node_id: id, version: 1 });
             affectedNodeIds.push(id);
-            batchInserted.push({ id, type: op.type, name: op.name, version: 1 });
+            candidates.set(key, id);
             break;
           }
           case 'update': {
@@ -732,6 +691,38 @@ export class StateTree {
             this.pruneHistory(toDelete.id);
             this.deleteNodeStmt.run(op.node_id, this.namespace);
             results.push({ op: 'delete', node_id: op.node_id, version: toDelete.version });
+            affectedNodeIds.push(op.node_id);
+            break;
+          }
+          case 'unarchive': {
+            batchCandidates.clear();
+            const existing = this.getNodeByIdStmt.get(op.node_id, this.namespace) as NodeRow | undefined;
+            if (!existing) throw new Error(`Node not found: ${op.node_id}`);
+            if (!existing.archived) throw new Error(`Node is already active: ${op.node_id}`);
+
+            const histResult = this.insertHistoryStmt.run({
+              node_id: existing.id,
+              version: existing.version,
+              properties: existing.properties,
+              changed_by: null,
+              namespace: this.namespace,
+              source_agent: sourceAgent,
+            });
+            historyRowIds.push(histResult.lastInsertRowid);
+            this.pruneHistory(existing.id);
+
+            this.db.prepare(`
+              UPDATE nodes
+              SET archived = 0,
+                  confidence = MAX(confidence, ?),
+                  updated_at = strftime('%Y-%m-%dT%H:%M:%f','now'),
+                  last_decayed_at = NULL,
+                  version = version + 1,
+                  source_agent = ?,
+                  task_id = ?
+              WHERE id = ? AND namespace = ?
+            `).run(op.confidence ?? 0.5, sourceAgent, taskId, op.node_id, this.namespace);
+            results.push({ op: 'unarchive', node_id: op.node_id, version: existing.version + 1 });
             affectedNodeIds.push(op.node_id);
             break;
           }
@@ -1130,22 +1121,7 @@ export class StateTree {
    * immediately re-archive it, and boosts confidence above threshold if needed.
    */
   unarchiveNode(nodeId: string, minConfidence: number = 0.5): Node {
-    const txn = this.db.transaction(() => {
-      const existing = this.getNodeByIdStmt.get(nodeId, this.namespace) as NodeRow | undefined;
-      if (!existing) throw new Error(`Node not found: ${nodeId}`);
-      const nextConf = Math.max(existing.confidence, minConfidence);
-      this.db.prepare(`
-        UPDATE nodes
-        SET archived = 0,
-            confidence = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%f','now'),
-            last_decayed_at = NULL,
-            version = version + 1
-        WHERE id = ? AND namespace = ?
-      `).run(nextConf, nodeId, this.namespace);
-    });
-    txn.immediate();
-    this.fireCallbacks([nodeId]);
+    this.mutate([{ op: 'unarchive', node_id: nodeId, confidence: minConfidence }]);
     return this.getNode(nodeId)!;
   }
 }

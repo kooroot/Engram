@@ -225,8 +225,10 @@ export function formatMaintenanceReport(report: {
     lines.push(chalk.dim('─'.repeat(40)));
     const d = report.dedup;
     lines.push(chalk.bold(`  Dedup — ${d.clusters.length} cluster(s)`));
+    const sources = d.clusters.flatMap(c => c.sources);
+    const pending = sources.filter(s => s.matched_by === 'exact').length;
+    lines.push(`  Review only        ${sources.length - pending} similar node(s)`);
     if (dryRun) {
-      const pending = d.clusters.reduce((n, c) => n + c.sources.length, 0);
       lines.push(`  Would merge        ${pending} source node(s)`);
     } else {
       lines.push(`  Merged             ${d.merged_count} source node(s)`);
@@ -242,9 +244,9 @@ export function formatMaintenanceReport(report: {
     if (d.clusters.length > 0) {
       lines.push(chalk.dim('  Clusters:'));
       for (const c of d.clusters) {
-        lines.push(`    [${c.type}] ${chalk.cyan(c.target_name)} ← ${c.sources.length} dup(s)`);
+        lines.push(`    [${c.type}] ${chalk.cyan(c.target_name)} (${c.target_id})`);
         for (const s of c.sources) {
-          lines.push(chalk.dim(`      • ${s.name}  (${s.matched_by}, score ${s.score.toFixed(2)})`));
+          lines.push(chalk.dim(`      • ${s.name} [${s.id}]  (${s.matched_by}, score ${s.score.toFixed(2)})`));
         }
       }
     }

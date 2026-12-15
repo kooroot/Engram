@@ -2,6 +2,9 @@
 
 import { Command } from 'commander';
 import { ENGRAM_VERSION } from './version.js';
+import { autoLoadEngramEnv } from './config/load-env-file.js';
+
+autoLoadEngramEnv();
 
 const program = new Command('engram')
   .version(ENGRAM_VERSION)

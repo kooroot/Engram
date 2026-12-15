@@ -40,7 +40,7 @@ const createOp = z.object({
 
 const updateOp = z.object({
   op: z.literal('update'),
-  node_id: z.string().describe('ID of the node to update'),
+  node_id: z.string().min(1).max(128).describe('ID of the node to update'),
   set: propertiesSchema.describe('Properties to set or merge'),
   unset: z.array(z.string().max(128)).max(100).optional().describe('Property keys to remove'),
   name: z.string().max(512).optional().describe('New name'),
@@ -50,38 +50,45 @@ const updateOp = z.object({
 
 const deleteOp = z.object({
   op: z.literal('delete'),
-  node_id: z.string().describe('ID of the node to delete'),
+  node_id: z.string().min(1).max(128).describe('ID of the node to delete'),
 });
 
-export const opSchema = z.union([createOp, updateOp, deleteOp]);
+const unarchiveOp = z.object({
+  op: z.literal('unarchive'),
+  node_id: z.string().min(1).max(128).describe('ID of the archived node to restore'),
+  confidence: z.number().min(0.3).max(1).optional()
+    .describe('Restored confidence floor (default 0.5)'),
+});
+
+export const opSchema = z.union([createOp, updateOp, deleteOp, unarchiveOp]);
 
 export const mutationBatch = batch(opSchema);
 
 const createLinkOp = z.object({
   op: z.literal('create'),
-  source_id: z.string().describe('Source node ID'),
+  source_id: z.string().min(1).max(128).describe('Source node ID'),
   predicate: z.string().max(128).describe('Relationship type (e.g., works_on, knows, is_a)'),
-  target_id: z.string().describe('Target node ID'),
+  target_id: z.string().min(1).max(128).describe('Target node ID'),
   properties: propertiesSchema.describe('Edge metadata'),
   confidence: z.number().min(0).max(1).optional(),
 });
 
 const updateLinkOp = z.object({
   op: z.literal('update'),
-  edge_id: z.string().optional().describe('Edge ID (alternative to triplet)'),
-  source_id: z.string().optional(),
+  edge_id: z.string().min(1).max(128).optional().describe('Edge ID (alternative to triplet)'),
+  source_id: z.string().min(1).max(128).optional(),
   predicate: z.string().max(128).optional(),
-  target_id: z.string().optional(),
+  target_id: z.string().min(1).max(128).optional(),
   set: propertiesSchema.describe('Properties to merge'),
   confidence: z.number().min(0).max(1).optional(),
 });
 
 const deleteLinkOp = z.object({
   op: z.literal('delete'),
-  edge_id: z.string().optional(),
-  source_id: z.string().optional(),
+  edge_id: z.string().min(1).max(128).optional(),
+  source_id: z.string().min(1).max(128).optional(),
   predicate: z.string().max(128).optional(),
-  target_id: z.string().optional(),
+  target_id: z.string().min(1).max(128).optional(),
 });
 
 export const linkOpSchema = z.union([createLinkOp, updateLinkOp, deleteLinkOp]);

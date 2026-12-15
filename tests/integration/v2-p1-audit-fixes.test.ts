@@ -112,9 +112,10 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
       expect(decayedNode.archived).toBe(false);
       expect(decayedNode.confidence).toBeCloseTo(0.95, 2);
 
-      // Archived orphan can be restored cleanly via unarchiveNode
+      // Archived orphan can be restored through the public mutation surface.
       expect(core.stateTree.getNode(orphanId)!.archived).toBe(true);
-      const restored = core.stateTree.unarchiveNode(orphanId);
+      core.stateTree.mutate([{ op: 'unarchive', node_id: orphanId }]);
+      const restored = core.stateTree.getNode(orphanId)!;
       expect(restored.archived).toBe(false);
       expect(restored.confidence).toBeGreaterThanOrEqual(0.5);
     } finally {
@@ -333,7 +334,7 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
       `import { createEngramCore } from ${JSON.stringify(serviceEntry)};
        const c = createEngramCore({ dataDir: ${JSON.stringify(tmpDir)} }, { disableAutoEmbed: true });
        console.log('HOLDER_READY');
-       setInterval(() => {}, 1000);`,
+       setInterval(() => c.db.prepare('SELECT 1').get(), 250);`,
     ], { env: { ...process.env, ENGRAM_NO_ENV_FILE: '1' } });
     const closed = new Promise<void>(resolve => holder.once('close', () => resolve()));
     try {
@@ -382,8 +383,8 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
     );
 
     const tpl = getHookTemplates({ engramBin: stubBin, hostAi: 'claude' });
-    const hookScript = path.join(tmpDir, 'stop-autosave.mjs');
-    fs.writeFileSync(hookScript, tpl.stopAutosave, { mode: 0o755 });
+    const hookScript = path.join(tmpDir, 'session-end-autosave.mjs');
+    fs.writeFileSync(hookScript, tpl.sessionEndAutosave, { mode: 0o755 });
 
     const transcript = path.join(tmpDir, 'session-1.jsonl');
     fs.writeFileSync(transcript, 'x'.repeat(1000));
@@ -416,6 +417,28 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
 
   it('P1-7 (authz-06/07/08): persists DCR clients across restart, re-derives live client scopes, supports /revoke, and blocks rate-limit Bearer bypass', async () => {
     const REDIRECT = 'https://connector.example/cb';
+    const APPROVAL_SECRET = 'test-operator-secret';
+    const authorize = async (baseUrl: string, clientId: string, verifier: string): Promise<string> => {
+      const consent = await fetch(
+        `${baseUrl}/authorize?response_type=code&client_id=${clientId}`
+        + `&redirect_uri=${encodeURIComponent(REDIRECT)}&code_challenge=${pkceChallenge(verifier)}&code_challenge_method=S256`,
+      );
+      expect(consent.status).toBe(200);
+      const html = await consent.text();
+      const nonce = html.match(/name="nonce" value="([^"]+)"/)?.[1];
+      expect(nonce).toBeTruthy();
+
+      const approved = await fetch(`${baseUrl}/authorize`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          nonce: nonce!, decision: 'approve', approval_secret: APPROVAL_SECRET,
+        }),
+        redirect: 'manual',
+      });
+      expect(approved.status).toBe(302);
+      return new URL(approved.headers.get('location')!).searchParams.get('code')!;
+    };
 
     // --- Boot #1: register DCR client + issue static client token ---
     const core1 = createEngramCore({ dataDir: tmpDir, namespace: 'project:hub' }, { disableAutoEmbed: true });
@@ -433,7 +456,7 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
     const app1 = createApp(core1, {
       tokensConfig: staticTokens1,
       oauthDynamicRegistration: true,
-      oauthAutoApprove: true,
+      oauthApprovalSecret: APPROVAL_SECRET,
       rateLimit: false,
     });
     const srv1 = await startTestServer(app1);
@@ -453,12 +476,7 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
 
       // Exchange PKCE for DCR client
       const v1 = 'dcr-verifier-012345678901234567890123456789012345';
-      const a1 = await fetch(
-        `${srv1.baseUrl}/authorize?response_type=code&client_id=${dcrClientId}`
-        + `&redirect_uri=${encodeURIComponent(REDIRECT)}&code_challenge=${pkceChallenge(v1)}&code_challenge_method=S256`,
-        { redirect: 'manual' },
-      );
-      const c1 = new URL(a1.headers.get('location')!).searchParams.get('code')!;
+      const c1 = await authorize(srv1.baseUrl, dcrClientId, v1);
       const t1 = await (await fetch(`${srv1.baseUrl}/token`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -470,12 +488,7 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
 
       // Exchange PKCE for static client (initially has write_scopes: ['global', 'project:hub'])
       const v2 = 'static-verifier-0123456789012345678901234567890123';
-      const a2 = await fetch(
-        `${srv1.baseUrl}/authorize?response_type=code&client_id=static-live-scope`
-        + `&redirect_uri=${encodeURIComponent(REDIRECT)}&code_challenge=${pkceChallenge(v2)}&code_challenge_method=S256`,
-        { redirect: 'manual' },
-      );
-      const c2 = new URL(a2.headers.get('location')!).searchParams.get('code')!;
+      const c2 = await authorize(srv1.baseUrl, 'static-live-scope', v2);
       const t2 = await (await fetch(`${srv1.baseUrl}/token`, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -505,7 +518,7 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
     const app2 = createApp(core2, {
       tokensConfig: staticTokens2,
       oauthDynamicRegistration: true,
-      oauthAutoApprove: true,
+      oauthApprovalSecret: APPROVAL_SECRET,
       rateLimit: { burst: 3, refillPerSecond: 0.01, idleTimeoutMs: 60_000 },
     });
     const srv2 = await startTestServer(app2);
