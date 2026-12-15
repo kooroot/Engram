@@ -1,3 +1,7 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { supportsRuntime } from '../../src/version.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { loadConfig } from '../../src/config/index.js';
 
@@ -38,6 +42,32 @@ describe('loadConfig', () => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  });
+
+  it('uses one home directory even if the current project has its own database', () => {
+    const cwd = process.cwd();
+    const dir = mkdtempSync(join(tmpdir(), 'engram-config-'));
+    try {
+      mkdirSync(join(dir, 'data'));
+      writeFileSync(join(dir, 'data', 'engram.db'), '');
+      process.chdir(dir);
+      expect(loadConfig().dataDir).toBe(join(homedir(), '.engram'));
+      process.env['ENGRAM_DATA_DIR'] = './data';
+      expect(loadConfig().dataDir).toBe(join(process.cwd(), 'data'));
+      expect(loadConfig({ dataDir: dir }).dataDir).toBe(dir);
+    } finally {
+      process.chdir(cwd);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires the tested SQLite runtime baselines', () => {
+    expect(supportsRuntime('bun', '1.2.0')).toBe(false);
+    expect(supportsRuntime('bun', '1.4.2')).toBe(true);
+    expect(supportsRuntime('node', '22.13.0')).toBe(false);
+    expect(supportsRuntime('node', '24.16.9')).toBe(false);
+    expect(supportsRuntime('node', '24.17.0')).toBe(true);
+    expect(supportsRuntime('node', '26.0.0')).toBe(true);
   });
 
   it('defaults node_history retention to 20 snapshots plus original v1', () => {

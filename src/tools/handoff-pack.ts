@@ -1,6 +1,6 @@
+import { handoff } from '../service/commands.js';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { writeHandoff } from '../service.js';
 import { authorizeCaller } from '../policy/index.js';
 import {
   formatToolError,
@@ -27,7 +27,7 @@ export function registerHandoffPack(server: McpServer, ctx: ToolRuntimeContext):
       from_role: z.string().max(64).optional().describe('(write mode) Sender role override'),
       to_role: z.string().max(64).optional().describe('(write mode) Intended recipient role'),
       limit: z.number().min(1).max(50).default(5).describe('(read mode) Max packets to return (newest first)'),
-      idempotency_key: z.string().max(128).optional().describe('(write mode) Deduplication key for safe retries'),
+      idempotency_key: z.string().min(1).max(128).optional().describe('(write mode) Deduplication key for safe retries'),
     },
   }, async (input) => {
     try {
@@ -38,35 +38,13 @@ export function registerHandoffPack(server: McpServer, ctx: ToolRuntimeContext):
             isError: true,
           };
         }
-        const { namespace, caller } = resolveWriteCore(ctx, input.namespace);
+        const { scopedCore, namespace, caller } = resolveWriteCore(ctx, input.namespace);
         await authorizeCaller(ctx.policy, caller, 'engram_handoff_pack', {
           ...input,
           namespace,
         });
 
-        const { value: packet, replayed } = await ctx.core.idempotencyStore.run(
-          input.idempotency_key,
-          namespace,
-          'engram_handoff_pack',
-          () => writeHandoff(ctx.core, {
-            task_id: input.task_id,
-            namespace,
-            from_agent: caller.agentId,
-            from_role: input.from_role ?? caller.role ?? null,
-            to_role: input.to_role ?? null,
-            status: input.status ?? 'handoff',
-            summary: input.summary!.trim(),
-            artifacts: input.artifacts ?? [],
-            open_issues: input.open_issues ?? [],
-          }),
-          {
-            task_id: input.task_id,
-            status: input.status ?? 'handoff',
-            summary: input.summary!.trim(),
-            artifacts: input.artifacts ?? [],
-            open_issues: input.open_issues ?? [],
-          },
-        );
+        const { value: packet, replayed } = await handoff(scopedCore, caller, { ...input, summary: input.summary });
 
         return {
           content: [{

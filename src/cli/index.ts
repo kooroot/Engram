@@ -545,7 +545,7 @@ export function registerCLICommands(program: Command): void {
 
   program
     .command('serve')
-    .description('Start Engram v2 HTTP server (Remote Streamable HTTP MCP /mcp + OAuth 2.1 + REST API)')
+    .description('Start Engram HTTP server (Remote Streamable HTTP MCP /mcp + OAuth 2.1 + REST API)')
     .option('-p, --port <port>', 'Port number', '3333')
     .option('--host <host>', 'Host to bind', '127.0.0.1')
     .option('--tokens <path>', 'Path to tokens.yaml for per-agent auth & OAuth clients')
@@ -572,7 +572,7 @@ export function registerCLICommands(program: Command): void {
       const port = parseInt(opts.port, 10);
 
       const logBanner = () => {
-        console.log(`Engram v2 server listening on http://${opts.host}:${port}`);
+        console.log(`Engram server listening on http://${opts.host}:${port}`);
         console.log(`  namespace (default): ${core.config.namespace}`);
         console.log(`  MCP  POST/GET/DELETE /mcp  (Streamable HTTP)`);
         console.log(`  Auth GET  /.well-known/oauth-authorization-server`);

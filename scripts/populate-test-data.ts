@@ -5,7 +5,9 @@
  */
 import { createEngramCore } from '../src/service.js';
 
-const core = createEngramCore();
+const dataDir = process.env.ENGRAM_DATA_DIR;
+if (!dataDir?.trim()) throw new Error('Set ENGRAM_DATA_DIR to a test directory before populating fixtures.');
+const core = createEngramCore({ dataDir, embedding: { provider: 'none' } }, { disableAutoEmbed: true });
 
 console.log('Creating nodes...');
 const { results: nodes } = core.stateTree.mutate([

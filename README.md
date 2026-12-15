@@ -1,5 +1,5 @@
 <p align="center">
-  <h1 align="center">Engram v2</h1>
+  <h1 align="center">Engram v3</h1>
   <p align="center">
     <strong>AI-native persistent multi-agent memory hub — knowledge graph, Remote Streamable HTTP MCP, Effect v4, zero-compile SQLite.</strong>
   </p>
@@ -27,23 +27,29 @@ Agent needs context about Alice across global + project scopes
   → Pinned Global Rules → Latest Task Handoff → Active Project Decisions & Graph Neighbors
 ```
 
-## Why Engram v2?
+## Why Engram v3?
 
-| Problem | Traditional Approach | Engram v2 |
+| Problem | Traditional Approach | Engram v3 |
 |---------|---------------------|-----------|
 | Update a fact | Rewrite / summarize entire doc | `UPDATE nodes SET … WHERE id = ?` (atomic `BEGIN IMMEDIATE`) |
 | Recall an entity | Embed + search + pray | Direct O(1) graph lookup + batched BFS + FTS5 + `sqlite-vec` |
 | Multi-agent memory | Isolated per-tool siloes | Shared `global` + `project:*` + `team:*` scopes with `CallerContext` attribution |
 | Cloud connectors | Local stdio only | Streamable HTTP `/mcp` + OAuth 2.1 (PKCE `S256`, rotating refresh, `/revoke`) + `tokens.yaml` |
-| Native SQLite builds | `better-sqlite3` ABI breakage | Zero-native-compile `bun:sqlite` (primary) + Node `>= 22.5` `node:sqlite` fallback |
+| Native SQLite builds | `better-sqlite3` ABI breakage | Zero-native-compile `bun:sqlite` (primary) + Node `>= 24.17.0` `node:sqlite` fallback |
 | Agent handoffs | Lost between sessions | Structured `engram_handoff_pack` + idempotent retries (`idempotency_key`) |
 | Audit trail | Overwritten and lost | Per-namespace SHA-256 hash-chained `events` + versioned `node_history` |
+
+## Upgrading to 3.0.0
+
+- Use Bun 1.4.2+ or Node.js 24.17.0+ with SQLite FTS5.
+- If you previously used `./data/engram.db`, set `ENGRAM_DATA_DIR` to the absolute path of that directory before starting Engram. The default is now always `~/.engram`.
+- Keyed writes now commit atomically across MCP, REST and Effect. [Review the API changes](#install-recommended) before upgrading library integrations.
 
 ## Quick Start
 
 ### Install (recommended)
 
-Requires **Bun `>= 1.2`** (recommended) or **Node.js `>= 22.5`** (built-in `node:sqlite`).
+Requires **Bun `>= 1.4.2`** (recommended) or **Node.js `>= 24.17.0`** (built-in `node:sqlite`).
 
 ```bash
 bun install -g @kooroot/engram     # or: npm i -g @kooroot/engram
@@ -54,12 +60,18 @@ engram doctor --remote              # also verify Remote MCP, tokens.yaml, OAuth
 
 `engram onboard` detects installed AI CLIs (`claude`, `codex`, `gemini`), registers Engram as a stdio MCP server, and optionally installs lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `SessionEnd` autosave).
 
+The SQLite build must support FTS5. Run `engram doctor` to check the runtime and database features.
+
+Engram uses `~/.engram` from every working directory. To use a project-local database, set `ENGRAM_DATA_DIR` to its absolute directory before starting the CLI or MCP server. Existing files are never moved automatically.
+
+Library users should register tools with `registerEngramTools(server, context)`. The positional `registerAllTools` entry point has been removed. Use `stateTree.getNodeByName(name, type)` for typed lookups. Use `idempotencyStore.run` with a synchronous SQLite callback returning a non-null JSON result. Standalone replay-record writes are no longer exposed. An outstanding key recorded with an earlier request hash can return a conflict after upgrading. Verify the original operation before issuing a new key.
+
 ### From source (development)
 
 ```bash
 git clone https://github.com/kooroot/Engram.git
 cd Engram
-bun install
+bun install --frozen-lockfile
 bun run build
 bun link
 engram onboard
@@ -152,6 +164,12 @@ See [docs/REMOTE_MCP.md](docs/REMOTE_MCP.md) for full setup with Cloudflare Tunn
 - `POST /revoke` (RFC 7009 token/family revocation)
 - `POST /register` (RFC 7591 Dynamic Client Registration — opt-in, strict `https://`/loopback URI validation, SQLite-persisted with TTL and client caps)
 
+## Write and query behavior
+
+- A keyed write and its replay record commit together in the main SQLite database. A retry with the same namespace, key, tool, caller attribution and payload replays the recorded response. A conflicting payload or tool is rejected. Keys expire after seven days. Embedding work starts after commit.
+- For `query_engram`, use `node_name` with `node_type` to distinguish entities with the same name. Lookup and exact deduplication both trim, lowercase and apply Unicode NFKC normalization.
+- `max_tokens` bounds the estimated size of the tool text (3.3 characters per token). JSON responses prioritize nodes, then edges. Oversized nodes may appear as references with `id`, `type`, `name` and `namespace`. Check `meta.truncated` and fetch by ID with a larger budget for more detail.
+
 ## Architecture
 
 ```
@@ -178,7 +196,7 @@ Settings resolve in order: explicit overrides > environment variables > `<dataDi
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ENGRAM_DATA_DIR` | `~/.engram` *(or `./data` if `./data/engram.db` exists)* | Directory for SQLite databases (`0700` dir, `0600` DB files) |
+| `ENGRAM_DATA_DIR` | `~/.engram` | Directory for SQLite databases (`0700` dir, `0600` DB files) |
 | `ENGRAM_NAMESPACE` | `default` | Default namespace (`default`, `global`, `project:foo`, `team:bar`) |
 | `ENGRAM_EMBEDDING_PROVIDER` | `none` | `none`, `openai`, `ollama` (default 768-dim), `local`, or `shell` (`none` never sends data to OpenAI even if `OPENAI_API_KEY` is exported) |
 | `ENGRAM_TOKENS_FILE` | `~/.engram/tokens.yaml` | Per-agent Bearer tokens & OAuth clients (fails closed on parse error) |
@@ -203,13 +221,15 @@ Settings resolve in order: explicit overrides > environment variables > `<dataDi
 ## Development
 
 ```bash
-bun install                 # Install dependencies
-bun run typecheck           # Strict tsc across src/ AND tests/
+bun install --frozen-lockfile # Install locked dependencies
+bun run typecheck           # Strict tsc across src/, tests/ and scripts/
 bun run build               # Compile dist/ + copy SQL migrations
 bun run test                # Run all tests on Bun (bun:sqlite)
 bun run test:node           # Run all tests on Node.js (node:sqlite via Vitest)
 bun run bench               # Run scripts/bench-perf.ts hot-path benchmarks
 ```
+
+The FTS and performance benchmarks use disposable databases. `bun run bench --scale=1000 --live=/path/to/snapshot` runs the write benchmarks on a copy. The two fixture population scripts require an explicit `ENGRAM_DATA_DIR` pointing to a test directory.
 
 ## License
 

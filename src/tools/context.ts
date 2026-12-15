@@ -1,6 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { EngramCore } from '../service.js';
-import type { MutationAttribution } from '../types/index.js';
 import {
   EngramPolicyError,
   type CallerContext,
@@ -69,17 +68,6 @@ export function resolveReadScopes(
   }
   const fallback = caller.defaultNamespace ?? ctx.core.config.namespace;
   return { scopes: [fallback], caller };
-}
-
-export function extractAttribution(
-  caller: CallerContext,
-  input: { task_id?: string; role?: string },
-): MutationAttribution {
-  return {
-    source_agent: caller.agentId,
-    role: input.role ?? caller.role ?? null,
-    task_id: input.task_id ?? caller.taskId ?? null,
-  };
 }
 
 export function formatToolError(err: unknown): {

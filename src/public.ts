@@ -125,7 +125,7 @@ export type { EngramServiceShape, EngramOperationError, ToolRegistryShape } from
 // MCP Server, Tools & HTTP/Streamable MCP API
 export { createEngramServer, createMcpServerForCaller, buildServerInstructions } from './server.js';
 export type { EngramServer, CreateServerOptions } from './server.js';
-export { CoreEngramToolModule, registerEngramTools, registerAllTools } from './tools/index.js';
+export { CoreEngramToolModule, registerEngramTools } from './tools/index.js';
 export type { ToolModule, ToolRuntimeContext, RegisterEngramToolsOptions } from './tools/index.js';
 export { createApp } from './api/index.js';
 export type { ApiOptions } from './api/index.js';

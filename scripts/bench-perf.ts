@@ -1,16 +1,20 @@
 /**
  * Engram performance benchmark harness.
- * Usage: npx tsx bench.ts [--scale 1000,5000,20000] [--live /path/to/live-copy-dir]
+ * Usage: bun run bench --scale=1000,5000,20000 [--live=/path/to/snapshot]
  *
- * Isolated: every run works on synthetic DBs created under this script's dir
- * (or a *copy* of the live DB). Never touches ~/.engram.
+ * Each run uses disposable synthetic DBs or SQLite snapshots of the input.
  */
 process.env.ENGRAM_NO_ENV_FILE = '1';
 delete process.env.OPENAI_API_KEY;
+delete process.env.ENGRAM_DB_FILENAME;
+delete process.env.ENGRAM_VEC_DB_FILENAME;
+delete process.env.ENGRAM_NAMESPACE;
 delete process.env.ENGRAM_EMBEDDING_PROVIDER;
 process.env.ENGRAM_LOG_LEVEL = 'error';
 
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { openDatabase } from '../src/db/driver.js';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { ulid } from 'ulid';
@@ -116,7 +120,7 @@ function populate(core: EngramCore, nNodes: number, seed = 42) {
     }
     // hubs: first 2% of nodes get 20% of edges
     const nEdges = Math.floor(nNodes * 1.2);
-    const hubCount = Math.max(3, Math.floor(nNodes * 0.02));
+    const hubCount = Math.min(ids.length, Math.max(3, Math.floor(nNodes * 0.02)));
     const preds = ['discovered_in', 'decided_in', 'relates_to', 'implemented_in', 'applies_to', 'documents'];
     for (let i = 0; i < nEdges; i++) {
       const src = ids[Math.floor(rng() * ids.length)];
@@ -171,6 +175,11 @@ async function runSuite(tag: string, core: EngramCore, ids: string[], results: R
   }
 
   // 3. update
+  if (ids.length < 3) {
+    // A tiny input can still exercise links using the fresh nodes just written.
+    ids = (db.prepare('SELECT id FROM nodes WHERE namespace=? AND archived=0 LIMIT 3')
+      .all(ns) as { id: string }[]).map(row => row.id);
+  }
   const someId = ids[Math.floor(ids.length / 2)];
   await bench('mutate: update x1', 30, () => {
     core.stateTree.mutate([{ op: 'update', node_id: someId, set: { counter: counter++ } }]);
@@ -203,7 +212,7 @@ async function runSuite(tag: string, core: EngramCore, ids: string[], results: R
   }, out);
 
   await bench('getContext: entities+topic (graph)', 30, async () => {
-    await getContext(core, { topic: 'benchmark profile', entities: [ids[0], ids[1], ids[2]], strategy: 'graph', maxTokens: 2000 });
+    await getContext(core, { topic: 'benchmark profile', entities: ids.slice(0, 3), strategy: 'graph', maxTokens: 2000 });
   }, out);
 
   // 8. traverse from a hub, depth 2
@@ -251,13 +260,13 @@ function benchCoreOpen(dataDir: string, results: Record<string, any>, tag: strin
 async function main() {
   const scalesArg = process.argv.find(a => a.startsWith('--scale'));
   const scales = scalesArg ? scalesArg.split('=')[1].split(',').map(Number) : [1000, 5000, 20000];
+  if (scales.some(n => !Number.isSafeInteger(n) || n < 1)) throw new Error('Expected --scale=1000,5000,...');
   const liveArg = process.argv.find(a => a.startsWith('--live'));
   const results: Record<string, any> = {};
 
   for (const n of scales) {
-    const dir = path.join(HERE, `db-${n}`);
-    fs.rmSync(dir, { recursive: true, force: true });
-    fs.mkdirSync(dir, { recursive: true });
+    using scratch = fs.mkdtempDisposableSync(path.join(tmpdir(), 'engram-perf-'));
+    const dir = scratch.path;
     const core = createEngramCore({ dataDir: dir }, { disableAutoEmbed: true });
     const t0 = performance.now();
     const { ids } = populate(core, n);
@@ -268,7 +277,21 @@ async function main() {
   }
 
   if (liveArg) {
-    const liveDir = liveArg.split('=')[1];
+    const source = liveArg.slice('--live='.length);
+    if (!source) throw new Error('Expected --live=/path/to/snapshot');
+    using scratch = fs.mkdtempDisposableSync(path.join(tmpdir(), 'engram-copy-'));
+    const liveDir = scratch.path;
+    // The suite mutates the graph. Never run those writes against its input.
+    for (const file of ['engram.db', 'engram-vec.db']) {
+      const input = path.join(source, file);
+      if (file === 'engram-vec.db' && !fs.existsSync(input)) continue;
+      const db = openDatabase(input, { readonly: true });
+      try {
+        db.prepare('VACUUM INTO ?').run(path.join(liveDir, file));
+      } finally {
+        db.close();
+      }
+    }
     const core = createEngramCore({ dataDir: liveDir }, { disableAutoEmbed: true });
     const ids = (core.db.prepare("SELECT id FROM nodes WHERE namespace='default' AND archived=0").all() as any[]).map(r => r.id);
     await runSuite('live-copy', core, ids, results);
@@ -276,6 +299,7 @@ async function main() {
     core.close();
   }
 
+  fs.mkdirSync(HERE, { recursive: true });
   fs.writeFileSync(path.join(HERE, `results-${process.argv.includes('--tag') ? process.argv[process.argv.indexOf('--tag') + 1] : 'baseline'}.json`), JSON.stringify(results, null, 2));
   console.log('\nresults written.');
 }

@@ -1,4 +1,5 @@
-export type EventType = 'observation' | 'action' | 'mutation' | 'query' | 'system';
+export const EVENT_TYPES = ['observation', 'action', 'mutation', 'query', 'system'] as const;
+export type EventType = typeof EVENT_TYPES[number];
 export type EventSource = 'user' | 'agent' | 'system';
 
 export interface Event {

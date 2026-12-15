@@ -23,7 +23,7 @@ const searchMemoryInputSchema = {
     .describe('Optional multi-scope read list'),
 };
 
-export function registerSearchMemoryV2(server: McpServer, ctx: ToolRuntimeContext): void {
+export function registerSearchMemory(server: McpServer, ctx: ToolRuntimeContext): void {
   server.registerTool('search_memory', {
     description: 'Semantic vector search across memory scopes. Returns results ranked by similarity.',
     inputSchema: searchMemoryInputSchema,
@@ -43,23 +43,6 @@ export function registerSearchMemoryV2(server: McpServer, ctx: ToolRuntimeContex
         input,
         scopes,
       );
-    } catch (err) {
-      return formatToolError(err);
-    }
-  });
-}
-
-export function registerSearchMemory(
-  server: McpServer,
-  vectorStore: VectorStore,
-  embeddingProvider: EmbeddingProvider | null,
-): void {
-  server.registerTool('search_memory', {
-    description: 'Semantic vector search across memory. Returns results ranked by similarity.',
-    inputSchema: searchMemoryInputSchema,
-  }, async (input) => {
-    try {
-      return await runSearch(vectorStore, embeddingProvider, input, [vectorStore.ns]);
     } catch (err) {
       return formatToolError(err);
     }

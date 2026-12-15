@@ -1,9 +1,8 @@
 /**
  * Thin SQLite driver abstraction for Engram v2.
  *
- * Uses `bun:sqlite` natively when running on Bun (zero native compilation) and
- * falls back to Node's built-in `node:sqlite` (`DatabaseSync`, Node >= 22.5)
- * when running under Node.js. Both runtimes support `sqlite-vec` extension
+ * Uses `bun:sqlite` on Bun and built-in `node:sqlite` on Node.js.
+ * Both runtimes support `sqlite-vec` extension
  * loading and IMMEDIATE transactions with SAVEPOINT nesting.
  *
  * On macOS under Bun, Apple's system libsqlite3 disables dynamic extension
@@ -12,6 +11,7 @@
  * so `sqlite-vec` loads cleanly out of the box.
  */
 import fs from 'node:fs';
+import { runtime, RUNTIME_REQUIREMENTS } from '../version.js';
 import { createRequire } from 'node:module';
 
 export interface RunResult {
@@ -37,6 +37,7 @@ export interface DbAdapter {
   prepare(sql: string): DbStatement;
   exec(sql: string): void;
   pragma(expr: string): unknown;
+  afterCommit(callback: () => void): void;
   transaction<F extends (...args: any[]) => any>(fn: F): DbTransaction<F>;
   loadExtension(path: string): void;
   close(): void;
@@ -57,10 +58,6 @@ const DARWIN_SQLITE_CANDIDATES = [
 
 let bunCustomSqliteConfigured = false;
 let configuredCustomSqlitePath: string | null = null;
-
-function isBunRuntime(): boolean {
-  return typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
-}
 
 /**
  * Configure Bun's custom libsqlite3 on macOS before the first Database is
@@ -96,15 +93,77 @@ export function ensureBunCustomSqlite(bunSqliteMod: {
   return null;
 }
 
-/** Returns active SQLite runtime info for diagnostics (`engram doctor`). */
 export function getSqliteDriverInfo(): {
   driver: 'bun:sqlite' | 'node:sqlite';
   customLib: string | null;
 } {
   return {
-    driver: isBunRuntime() ? 'bun:sqlite' : 'node:sqlite',
+    driver: runtime.engine === 'bun' ? 'bun:sqlite' : 'node:sqlite',
     customLib: configuredCustomSqlitePath,
   };
+}
+
+/** Both drivers share savepoint semantics. Effects on other stores (vectors,
+ * embeddings) may run only after the outermost write commits. */
+abstract class SqliteTransactions {
+  private txnDepth = 0;
+  private readonly callbacks: Array<() => void> = [];
+  abstract exec(sql: string): void;
+
+  afterCommit(callback: () => void): void {
+    if (this.txnDepth) this.callbacks.push(callback);
+    else callback();
+  }
+
+  transaction<F extends (...args: any[]) => any>(fn: F): DbTransaction<F> {
+    const runWithMode = (mode: '' | 'DEFERRED' | 'IMMEDIATE' | 'EXCLUSIVE') => {
+      return (...args: Parameters<F>): ReturnType<F> => {
+        const isOuter = this.txnDepth === 0;
+        const sp = `engram_sp_${this.txnDepth}`;
+        if (isOuter) {
+          this.exec(mode ? `BEGIN ${mode}` : 'BEGIN');
+        } else {
+          this.exec(`SAVEPOINT ${sp}`);
+        }
+        const checkpoint = this.callbacks.length;
+        this.txnDepth++;
+        let result: ReturnType<F>;
+        try {
+          result = fn(...args);
+          if (isOuter) {
+            this.exec('COMMIT');
+          } else {
+            this.exec(`RELEASE SAVEPOINT ${sp}`);
+          }
+        } catch (err) {
+          this.callbacks.length = checkpoint;
+          try {
+            if (isOuter) {
+              this.exec('ROLLBACK');
+            } else {
+              this.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+              this.exec(`RELEASE SAVEPOINT ${sp}`);
+            }
+          } catch {
+            // Best-effort rollback if SQLite already rolled back the txn
+          }
+          throw err;
+        } finally {
+          this.txnDepth--;
+        }
+        if (isOuter) {
+          for (const callback of this.callbacks.splice(0)) callback();
+        }
+        return result;
+      };
+    };
+
+    const defaultFn = runWithMode('') as DbTransaction<F>;
+    defaultFn.deferred = runWithMode('DEFERRED');
+    defaultFn.immediate = runWithMode('IMMEDIATE');
+    defaultFn.exclusive = runWithMode('EXCLUSIVE');
+    return defaultFn;
+  }
 }
 
 // ─── bun:sqlite adapter ───────────────────────────────────────
@@ -116,52 +175,27 @@ interface RawBunStatement {
   finalize?: () => void;
 }
 
-interface RawBunTransaction<F extends (...args: any[]) => any> {
-  (...args: Parameters<F>): ReturnType<F>;
-  deferred: (...args: Parameters<F>) => ReturnType<F>;
-  immediate: (...args: Parameters<F>) => ReturnType<F>;
-  exclusive: (...args: Parameters<F>) => ReturnType<F>;
-}
-
 interface RawBunDatabase {
   prepare(sql: string): RawBunStatement;
-  query(sql: string): RawBunStatement;
   exec(sql: string): void;
-  transaction<F extends (...args: any[]) => any>(fn: F): RawBunTransaction<F>;
   loadExtension(path: string): void;
-  close(): void;
+  close(throwOnError: boolean): void;
 }
 
-class BunSqliteAdapter implements DbAdapter {
+class BunSqliteAdapter extends SqliteTransactions implements DbAdapter {
   readonly driver = 'bun:sqlite' as const;
   private changesStmt: RawBunStatement | null = null;
-  private readonly trackedStmts: Array<WeakRef<RawBunStatement>> = [];
-
-  constructor(private readonly raw: RawBunDatabase) {}
-
-  private trackStmt(stmt: RawBunStatement): RawBunStatement {
-    if (this.trackedStmts.length >= 1024) {
-      let w = 0;
-      for (let i = 0; i < this.trackedStmts.length; i++) {
-        if (this.trackedStmts[i]!.deref() !== undefined) {
-          this.trackedStmts[w++] = this.trackedStmts[i]!;
-        }
-      }
-      this.trackedStmts.length = w;
-    }
-    this.trackedStmts.push(new WeakRef(stmt));
-    return stmt;
-  }
+  constructor(private readonly raw: RawBunDatabase) { super(); }
 
   private getChangesStmt(): RawBunStatement {
     if (!this.changesStmt) {
-      this.changesStmt = this.trackStmt(this.raw.prepare('SELECT changes() AS c'));
+      this.changesStmt = this.raw.prepare('SELECT changes() AS c');
     }
     return this.changesStmt;
   }
 
   prepare(sql: string): DbStatement {
-    const stmt = this.trackStmt(this.raw.prepare(sql));
+    const stmt = this.raw.prepare(sql);
     const getChangesStmt = () => this.getChangesStmt();
     return {
       get(...params: unknown[]): unknown {
@@ -212,30 +246,17 @@ class BunSqliteAdapter implements DbAdapter {
     }
   }
 
-  transaction<F extends (...args: any[]) => any>(fn: F): DbTransaction<F> {
-    return this.raw.transaction(fn);
-  }
-
   loadExtension(extPath: string): void {
     this.raw.loadExtension(extPath);
   }
 
   close(): void {
-    // Finalize any still-live prepared statements so bun:sqlite releases the
-    // WAL/-shm file descriptors immediately instead of deferring until GC.
-    for (const ref of this.trackedStmts) {
-      const stmt = ref.deref();
-      if (stmt) {
-        try { stmt.finalize?.(); } catch { /* ignore */ }
-      }
-    }
-    this.trackedStmts.length = 0;
-    this.changesStmt = null;
-    this.raw.close();
+    // Strict close finalizes statements and releases WAL locks before restore.
+    this.raw.close(true);
   }
 }
 
-// ─── node:sqlite adapter (fallback for Node >= 22.5) ──────────
+// ─── node:sqlite adapter (fallback for Node >= 24.17.0) ──────────
 
 interface RawNodeStatement {
   get(...params: unknown[]): unknown;
@@ -267,11 +288,10 @@ function normalizeNodeSqliteError(err: unknown): never {
   throw err;
 }
 
-class NodeSqliteAdapter implements DbAdapter {
+class NodeSqliteAdapter extends SqliteTransactions implements DbAdapter {
   readonly driver = 'node:sqlite' as const;
-  private txnDepth = 0;
 
-  constructor(private readonly raw: RawNodeDatabase) {}
+  constructor(private readonly raw: RawNodeDatabase) { super(); }
 
   prepare(sql: string): DbStatement {
     const stmt = this.raw.prepare(sql);
@@ -322,50 +342,6 @@ class NodeSqliteAdapter implements DbAdapter {
     }
   }
 
-  transaction<F extends (...args: any[]) => any>(fn: F): DbTransaction<F> {
-    const runWithMode = (mode: '' | 'DEFERRED' | 'IMMEDIATE' | 'EXCLUSIVE') => {
-      return (...args: Parameters<F>): ReturnType<F> => {
-        const isOuter = this.txnDepth === 0;
-        const sp = `engram_sp_${this.txnDepth}`;
-        if (isOuter) {
-          this.exec(mode ? `BEGIN ${mode}` : 'BEGIN');
-        } else {
-          this.exec(`SAVEPOINT ${sp}`);
-        }
-        this.txnDepth++;
-        try {
-          const result = fn(...args);
-          this.txnDepth--;
-          if (isOuter) {
-            this.exec('COMMIT');
-          } else {
-            this.exec(`RELEASE SAVEPOINT ${sp}`);
-          }
-          return result;
-        } catch (err) {
-          this.txnDepth--;
-          try {
-            if (isOuter) {
-              this.exec('ROLLBACK');
-            } else {
-              this.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-              this.exec(`RELEASE SAVEPOINT ${sp}`);
-            }
-          } catch {
-            // Best-effort rollback if SQLite already rolled back the txn
-          }
-          throw err;
-        }
-      };
-    };
-
-    const defaultFn = runWithMode('') as DbTransaction<F>;
-    defaultFn.deferred = runWithMode('DEFERRED');
-    defaultFn.immediate = runWithMode('IMMEDIATE');
-    defaultFn.exclusive = runWithMode('EXCLUSIVE');
-    return defaultFn;
-  }
-
   loadExtension(extPath: string): void {
     this.raw.loadExtension(extPath);
   }
@@ -382,7 +358,10 @@ class NodeSqliteAdapter implements DbAdapter {
  * (`bun:sqlite` under Bun, `node:sqlite` under Node.js).
  */
 export function openDatabase(filename: string, options: OpenDatabaseOptions = {}): DbAdapter {
-  if (isBunRuntime()) {
+  if (!runtime.supported) {
+    throw new Error(`Engram requires ${RUNTIME_REQUIREMENTS} with SQLite FTS5. Found ${runtime.label}.`);
+  }
+  if (runtime.engine === 'bun') {
     const bunSqlite = require('bun:sqlite') as {
       Database: (new (
         path: string,

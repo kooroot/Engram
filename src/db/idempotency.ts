@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { createHash } from 'node:crypto';
 import type { DbAdapter, DbStatement } from './driver.js';
 
@@ -23,7 +24,7 @@ const DEFAULT_IDEMPOTENCY_TTL_MS = 7 * 86_400_000;
 function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(canonicalize);
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   for (const k of Object.keys(value as Record<string, unknown>).sort()) {
     const v = (value as Record<string, unknown>)[k];
     if (v !== undefined) out[k] = canonicalize(v);
@@ -59,7 +60,7 @@ export class IdempotencyStore {
       'SELECT namespace, key, tool, request_hash, response_json, created_at FROM idempotency_keys WHERE namespace = ? AND key = ?'
     );
     this.insertStmt = db.prepare(`
-      INSERT OR IGNORE INTO idempotency_keys (namespace, key, tool, request_hash, response_json, created_at)
+      INSERT INTO idempotency_keys (namespace, key, tool, request_hash, response_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
     `);
     this.deleteExpiredKeyStmt = db.prepare(
@@ -92,80 +93,50 @@ export class IdempotencyStore {
       );
     }
     const reqHash = hashIdempotencyPayload(requestPayload);
-    if (reqHash && row.request_hash && row.request_hash !== reqHash) {
+    if (row.request_hash !== reqHash) {
       throw new IdempotencyConflictError(
         `Idempotency key '${key}' was already used with a different request payload`,
       );
     }
-    try {
-      return JSON.parse(row.response_json) as T;
-    } catch {
-      return null;
-    }
+    const result = JSON.parse(row.response_json) as T;
+    if (result == null) throw new Error('Invalid idempotency replay record');
+    return result;
   }
 
-  set(
-    key: string,
-    namespace: string,
-    tool: string,
-    response: unknown,
-    requestPayload?: unknown,
-  ): void {
-    const reqHash = hashIdempotencyPayload(requestPayload);
-    this.insertStmt.run(namespace, key, tool, reqHash, JSON.stringify(response), Date.now());
-    this.writesSincePrune += 1;
-    if (this.writesSincePrune >= 100) {
-      this.writesSincePrune = 0;
-      try { this.prune(); } catch { /* best-effort */ }
-    }
-  }
-
-  /**
-   * Execute `fn` at most once per `(namespace, key, tool, requestPayload)`.
-   * Synchronous `fn` executes inside `BEGIN IMMEDIATE` for full atomicity;
-   * async `fn` checks under `BEGIN IMMEDIATE` before and after awaiting.
-   */
+  /** Synchronous SQLite writes and their replay record must commit together.
+   * Never yield between checking the key and committing the result. */
   async run<T>(
     key: string | undefined,
     namespace: string,
     tool: string,
-    fn: () => T | Promise<T>,
+    fn: () => T extends PromiseLike<unknown> ? never : T,
     requestPayload?: unknown,
   ): Promise<{ value: T; replayed: boolean }> {
-    if (!key) {
-      return { value: await fn(), replayed: false };
+    if (types.isAsyncFunction(fn)) {
+      throw new TypeError('Idempotent writes require a synchronous callback');
     }
+    if (key === undefined) return { value: fn(), replayed: false };
+    if (!key.length || key.length > 128) throw new RangeError('Invalid idempotency key length');
 
-    const reqHash = hashIdempotencyPayload(requestPayload);
+    const write = this.db.transaction(() => {
+      const cached = this.get<T>(key, namespace, tool, requestPayload);
+      if (cached !== null) return { value: cached, replayed: true };
 
-    // Check existing entry atomically first
-    const check = this.db.transaction(() =>
-      this.get<T>(key, namespace, tool, requestPayload),
-    ).immediate;
-    const cached = check();
-    if (cached !== null) {
-      return { value: cached, replayed: true };
-    }
-
-    const value = await fn();
-
-    // Persist atomically; if a concurrent caller raced and committed first,
-    // verify conflict/replay cleanly and return the canonical cached response.
-    const commit = this.db.transaction((): { value: T; replayed: boolean } => {
-      const raced = this.get<T>(key, namespace, tool, requestPayload);
-      if (raced !== null) {
-        return { value: raced, replayed: true };
+      const hash = hashIdempotencyPayload(requestPayload);
+      const value = fn();
+      if (value == null || typeof (value as { then?: unknown }).then === 'function') {
+        throw new TypeError('Idempotent writes require a synchronous, non-null JSON result');
       }
-      this.insertStmt.run(namespace, key, tool, reqHash, JSON.stringify(value), Date.now());
-      this.writesSincePrune += 1;
-      if (this.writesSincePrune >= 100) {
+      const json = JSON.stringify(value);
+      if (!json || json === 'null') throw new TypeError('Invalid idempotency result');
+      this.insertStmt.run(namespace, key, tool, hash, json, Date.now());
+      if (++this.writesSincePrune >= 100) {
         this.writesSincePrune = 0;
         this.prune();
       }
       return { value, replayed: false };
-    }).immediate;
-
-    return commit();
+    });
+    return write.immediate();
   }
 
   /** Prune entries older than `maxAgeMs` (default 7 days). */

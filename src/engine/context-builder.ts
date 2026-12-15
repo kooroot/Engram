@@ -46,7 +46,7 @@ function sortEdgesForDisplay(edges: Edge[]): Edge[] {
  * Builds a token-efficient text representation of a subgraph
  * suitable for injection into an LLM prompt.
  *
- * Token estimation: ~4 chars per token (rough average for English text).
+ * Uses the same estimate as structured query responses.
  */
 export function buildContext(
   nodes: Node[],
@@ -54,7 +54,7 @@ export function buildContext(
   options: Partial<ContextBuildOptions> = {},
 ): string {
   const opts = { ...DEFAULT_OPTIONS, ...options };
-  const maxChars = Math.floor(opts.maxTokens * 3.3);
+  const maxChars = tokenCharBudget(opts.maxTokens);
 
   // Sort pinned global rules first, then by confidence (highest first),
   // scope priority (team > project > custom > global), then recency.
@@ -116,7 +116,8 @@ export function buildContext(
       nodeNameMap,
       opts,
     );
-    const sectionChars = section.length;
+    const separator = lines.length > 0 ? 2 : 0;
+    const sectionChars = separator + section.length;
 
     if (charCount + sectionChars > maxChars) {
       // This node's full section doesn't fit. Emit just its header (so the
@@ -125,11 +126,10 @@ export function buildContext(
       // a latent bug: one oversized section (e.g. a hub with many edges, or a
       // very long summary) silently dropped every subsequent node from the
       // response, sometimes collapsing the whole context to a single header.
-      const header = `## ${node.name} [${node.type}]`;
-      if (charCount + header.length + 20 <= maxChars) {
+      const header = `## ${node.name} [${node.type}]\n\n(truncated)`;
+      if (charCount + separator + header.length <= maxChars) {
         lines.push(header);
-        lines.push('(truncated)');
-        charCount += header.length + 12; // header + '\n\n(truncated)'
+        charCount += separator + header.length;
       }
       continue;
     }
@@ -195,8 +195,13 @@ function formatNode(
  * Estimates the number of tokens in a string.
  * L2: Uses ~3.3 chars per token (better for structured/JSON-heavy content).
  */
+const CHARS_PER_TOKEN = 3.3;
+export function tokenCharBudget(tokens: number): number {
+  return Math.floor(tokens * CHARS_PER_TOKEN);
+}
+
 export function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 3.3);
+  return Math.ceil(text.length / CHARS_PER_TOKEN);
 }
 
 export interface ContextBriefInput {
@@ -219,7 +224,7 @@ export interface ContextBriefInput {
  */
 export function buildContextBrief(input: ContextBriefInput): string {
   const maxTokens = input.maxTokens ?? 1500;
-  const maxChars = Math.floor(maxTokens * 3.3);
+  const maxChars = tokenCharBudget(maxTokens);
   const parts: string[] = [];
   let usedChars = 0;
 

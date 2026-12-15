@@ -9,6 +9,7 @@ import { resolveEmbeddingProvider } from '../service.js';
 import { renderBanner } from './banner.js';
 import { getInstructionStatuses } from './agent-instructions.js';
 
+import { runtime, RUNTIME_REQUIREMENTS } from '../version.js';
 import { openDatabase, getSqliteDriverInfo } from '../db/driver.js';
 import { EventLog } from '../db/event-log.js';
 import { loadTokensFile, resolveTokensFilePath } from '../auth/tokens.js';
@@ -27,21 +28,25 @@ async function checkSqliteBindings(): Promise<CheckResult> {
     const db = openDatabase(':memory:');
     let vecDetail = 'sqlite-vec disabled';
     try {
-      const req = createRequire(import.meta.url);
-      const sqliteVec = req('sqlite-vec') as { load: (d: unknown) => void };
-      sqliteVec.load(db);
-      const ver = db.prepare('SELECT vec_version() AS v').get() as { v?: string } | undefined;
-      vecDetail = `sqlite-vec ${ver?.v ?? 'loaded'}`;
-    } catch {
-      // sqlite-vec optional
+      db.exec('CREATE VIRTUAL TABLE fts_check USING fts5(content)');
+      try {
+        const req = createRequire(import.meta.url);
+        const sqliteVec = req('sqlite-vec') as { load: (d: unknown) => void };
+        sqliteVec.load(db);
+        const ver = db.prepare('SELECT vec_version() AS v').get() as { v?: string } | undefined;
+        vecDetail = `sqlite-vec ${ver?.v ?? 'loaded'}`;
+      } catch {
+        // sqlite-vec is optional.
+      }
+    } finally {
+      db.close();
     }
-    db.close();
     const info = getSqliteDriverInfo();
     const customSuffix = info.customLib ? `, lib=${info.customLib}` : '';
     return {
       status: 'ok',
       label: 'sqlite driver',
-      detail: `${info.driver} (${vecDetail}${customSuffix})`,
+      detail: `${info.driver} (FTS5, ${vecDetail}${customSuffix})`,
     };
   } catch (err) {
     const msg = (err as Error).message;
@@ -49,7 +54,7 @@ async function checkSqliteBindings(): Promise<CheckResult> {
       status: 'fail',
       label: 'sqlite driver',
       detail: `load error: ${msg.slice(0, 140)}`,
-      fix: 'Run with Bun (`bun >= 1.2`) or Node.js (`>= 22.5`). On macOS with Bun, install Homebrew sqlite (`brew install sqlite`) for sqlite-vec.',
+      fix: `Use ${RUNTIME_REQUIREMENTS} with SQLite FTS5. On macOS with Bun, install Homebrew SQLite for sqlite-vec.`,
     };
   }
 }
@@ -166,22 +171,12 @@ function fmtSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-async function checkNode(): Promise<CheckResult> {
-  const bunVer = (process.versions as Record<string, string | undefined>)['bun'];
-  if (bunVer) {
-    return { status: 'ok', label: 'runtime version', detail: `Bun v${bunVer} (native bun:sqlite)` };
-  }
-  const [majorStr, minorStr] = process.versions.node.split('.');
-  const major = Number(majorStr);
-  const minor = Number(minorStr ?? 0);
-  if (major > 22 || (major === 22 && minor >= 5)) {
-    return { status: 'ok', label: 'runtime version', detail: `Node v${process.versions.node} (≥ 22.5, node:sqlite)` };
-  }
+function checkRuntime(): CheckResult {
   return {
-    status: 'fail',
+    status: runtime.supported ? 'ok' : 'fail',
     label: 'runtime version',
-    detail: `Node v${process.versions.node} (need Bun ≥ 1.2 or Node ≥ 22.5 for node:sqlite)`,
-    fix: 'Install Bun (`curl -fsSL https://bun.sh/install | bash`) or upgrade Node.js ≥ 22.5.',
+    detail: `${runtime.label} (${runtime.engine}:sqlite)`,
+    fix: runtime.supported ? undefined : `Install ${RUNTIME_REQUIREMENTS}.`,
   };
 }
 
@@ -431,6 +426,7 @@ async function probeBindingsInChild(fromDir: string): Promise<boolean> {
         try {
           const { openDatabase } = await import('./dist/db/driver.js');
           const db = openDatabase(':memory:');
+          db.exec('CREATE VIRTUAL TABLE fts_check USING fts5(content)');
           db.close();
           process.exit(0);
         } catch { process.exit(1); }
@@ -645,7 +641,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
   const vecDb = path.join(dataDir, config.vecDbFilename);
 
   const results: CheckResult[] = [];
-  results.push(await checkNode());
+  results.push(checkRuntime());
   results.push(checkBuild());
   let bindingsResult = await checkSqliteBindings();
   results.push(bindingsResult);
@@ -676,7 +672,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
 
   // Auto-fix path: attemptAutoFix verifies success via a child process probe,
   // so we don't need an in-process recheck (which can hit stale module caches).
-  if (options.fix && bindingsResult.status === 'fail') {
+  if (options.fix && runtime.supported && bindingsResult.status === 'fail') {
     const fixed = await attemptAutoFix();
     console.log('');
     if (fixed) {
@@ -697,7 +693,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
   if (fails > 0) {
     console.log(chalk.red(`${fails} fail${fails === 1 ? '' : 's'}, ${warns} warning${warns === 1 ? '' : 's'}.`));
     if (results.some(r => r.label === 'sqlite driver' && r.status === 'fail')) {
-      console.log(chalk.dim('  Tip: re-run with `engram doctor --fix` or run with Bun >= 1.2 / Node >= 22.5.'));
+      console.log(chalk.dim(`  Tip: re-run with engram doctor --fix or use ${RUNTIME_REQUIREMENTS}.`));
     }
     process.exitCode = 1;
   } else if (warns > 0) {

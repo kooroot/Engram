@@ -1,11 +1,10 @@
+import { pin } from '../service/commands.js';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { pinRule } from '../service.js';
 import { authorizeCaller } from '../policy/index.js';
 import { propertiesSchema } from './schemas.js';
 import {
   assertValidNamespace,
-  extractAttribution,
   formatToolError,
   type ToolRuntimeContext,
 } from './context.js';
@@ -21,7 +20,7 @@ export function registerPinRule(server: McpServer, ctx: ToolRuntimeContext): voi
       scope: z.string().max(64).default('global').describe('Target scope/namespace (default: "global")'),
       properties: propertiesSchema.describe('Optional additional metadata'),
       task_id: z.string().max(128).optional().describe('Optional task ID attribution'),
-      idempotency_key: z.string().max(128).optional().describe('Deduplication key for safe retries'),
+      idempotency_key: z.string().min(1).max(128).optional().describe('Deduplication key for safe retries'),
     },
   }, async (input) => {
     try {
@@ -33,19 +32,7 @@ export function registerPinRule(server: McpServer, ctx: ToolRuntimeContext): voi
         scope,
       });
 
-      const { value: result, replayed } = await ctx.core.idempotencyStore.run(
-        input.idempotency_key,
-        scope,
-        'engram_pin_rule',
-        () => pinRule(ctx.core, {
-          name: input.name,
-          summary: input.summary,
-          scope,
-          properties: input.properties,
-          attribution: extractAttribution(caller, { task_id: input.task_id }),
-        }),
-        { name: input.name, summary: input.summary, scope, properties: input.properties },
-      );
+      const { value: result, replayed } = await pin(ctx.core, caller, input);
 
       return {
         content: [{

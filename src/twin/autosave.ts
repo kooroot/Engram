@@ -1,3 +1,4 @@
+import { normalizeName } from '../engine/dedup.js';
 import { readFileSync, statSync } from 'node:fs';
 import type { EngramCore } from '../service.js';
 import type { CreateLinkOp } from '../types/operations.js';
@@ -100,18 +101,19 @@ export async function runAutosave(opts: RunAutosaveOpts): Promise<AutosaveReport
   for (const sorted of [...extraction.items].sort(
     (a, b) => b.confidence - a.confidence,
   )) {
-    if (seenNames.has(sorted.name)) {
+    const key = normalizeName(sorted.name);
+    if (seenNames.has(key)) {
       report.duplicatesInBatch += 1;
       continue;
     }
-    seenNames.add(sorted.name);
+    seenNames.add(key);
     deduped.push(sorted);
   }
 
   for (const item of deduped) {
     try {
       const nodeType = KIND_TO_NODE_TYPE[item.kind];
-      const existing = opts.core.stateTree.getNodeByName(item.name);
+      const existing = opts.core.stateTree.getNodeByName(item.name, nodeType);
 
       let nodeId: string;
       if (existing) {

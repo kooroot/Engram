@@ -13,3 +13,77 @@ export const propertiesSchema = z.record(z.unknown()).optional()
     { message: `Properties must have at most ${MAX_PROPERTY_KEYS} keys` })
   .refine(val => !val || Object.values(val).every(isValueWithinLimit),
     { message: `Each property value must be ≤ ${MAX_PROPERTY_VALUE_CHARS} chars when stringified` });
+
+// Validate the entire batch before executing any item. A flat operation is
+// parsed through the same schema, which also strips transport-only fields.
+function batch<T extends z.ZodTypeAny>(operation: T) {
+  return z.preprocess(value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const body = value as Record<string, unknown>;
+    return body.operations === undefined ? { ...body, operations: [body] } : body;
+  }, z.object({
+    operations: z.array(operation).min(1).max(50),
+    task_id: z.string().max(128).optional(),
+    namespace: z.string().max(64).optional(),
+    idempotency_key: z.string().min(1).max(128).optional(),
+  }));
+}
+
+const createOp = z.object({
+  op: z.literal('create'),
+  type: z.string().max(64).describe('Node type (person, project, concept, rule, fact)'),
+  name: z.string().max(512).describe('Canonical name of the entity'),
+  properties: propertiesSchema.describe('Key-value attributes'),
+  summary: z.string().max(2000).optional().describe('Compact text summary for context injection'),
+  confidence: z.number().min(0).max(1).optional().describe('Confidence score (0-1)'),
+});
+
+const updateOp = z.object({
+  op: z.literal('update'),
+  node_id: z.string().describe('ID of the node to update'),
+  set: propertiesSchema.describe('Properties to set or merge'),
+  unset: z.array(z.string().max(128)).max(100).optional().describe('Property keys to remove'),
+  name: z.string().max(512).optional().describe('New name'),
+  summary: z.string().max(2000).optional().describe('Updated summary'),
+  confidence: z.number().min(0).max(1).optional().describe('Updated confidence'),
+});
+
+const deleteOp = z.object({
+  op: z.literal('delete'),
+  node_id: z.string().describe('ID of the node to delete'),
+});
+
+export const opSchema = z.union([createOp, updateOp, deleteOp]);
+
+export const mutationBatch = batch(opSchema);
+
+const createLinkOp = z.object({
+  op: z.literal('create'),
+  source_id: z.string().describe('Source node ID'),
+  predicate: z.string().max(128).describe('Relationship type (e.g., works_on, knows, is_a)'),
+  target_id: z.string().describe('Target node ID'),
+  properties: propertiesSchema.describe('Edge metadata'),
+  confidence: z.number().min(0).max(1).optional(),
+});
+
+const updateLinkOp = z.object({
+  op: z.literal('update'),
+  edge_id: z.string().optional().describe('Edge ID (alternative to triplet)'),
+  source_id: z.string().optional(),
+  predicate: z.string().max(128).optional(),
+  target_id: z.string().optional(),
+  set: propertiesSchema.describe('Properties to merge'),
+  confidence: z.number().min(0).max(1).optional(),
+});
+
+const deleteLinkOp = z.object({
+  op: z.literal('delete'),
+  edge_id: z.string().optional(),
+  source_id: z.string().optional(),
+  predicate: z.string().max(128).optional(),
+  target_id: z.string().optional(),
+});
+
+export const linkOpSchema = z.union([createLinkOp, updateLinkOp, deleteLinkOp]);
+
+export const linkBatch = batch(linkOpSchema);

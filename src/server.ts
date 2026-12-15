@@ -31,7 +31,7 @@ export interface CreateServerOptions {
 }
 
 export function buildServerInstructions(hasSemanticSearch: boolean): string {
-  return `You are connected to Engram v2, an AI-native persistent multi-agent memory system.
+  return `You are connected to Engram v${ENGRAM_VERSION}, an AI-native persistent multi-agent memory system.
 
 ## Available Tools
 

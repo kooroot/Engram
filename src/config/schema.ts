@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const ConfigSchema = z.object({
-  dataDir: z.string().default('./data'),
+  dataDir: z.string().trim().min(1),
   dbFilename: z.string().default('engram.db'),
   vecDbFilename: z.string().default('engram-vec.db'),
 

@@ -141,7 +141,7 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
   }
 
   // Close DB connections so we can verify exclusive ownership and overwrite cleanly.
-  core.close();
+  await core.closeAsync();
 
   // periphery-08: refuse to overwrite the live DB while another Engram/MCP
   // process still holds it open (otherwise that process keeps writing to an

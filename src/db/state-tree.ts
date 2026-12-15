@@ -14,7 +14,7 @@ import type {
 import { nodeFromRow, edgeFromRow } from '../types/index.js';
 import { safeJsonParse } from '../utils.js';
 import { metrics, startTimer, safeNamespaceLabel } from '../metrics.js';
-import { makeProbeCached, matchProbes, type MatchReason } from '../engine/dedup.js';
+import { normalizeName, makeProbeCached, matchProbes, type MatchReason } from '../engine/dedup.js';
 import { HISTORY_PRUNE_SQL } from '../engine/maintenance.js';
 import { resolveScopedNodes } from '../engine/scopes.js';
 import type { EventLog } from './event-log.js';
@@ -235,14 +235,8 @@ export class StateTree {
     return row ? nodeFromRow(row) : null;
   }
 
-  getNodeByName(name: string): Node | null {
-    const row = this.getNodeByNameStmt.get(name, this.namespace) as NodeRow | undefined;
-    return row ? nodeFromRow(row) : null;
-  }
-
-  getNodeByNameAndType(name: string, type: string): Node | null {
-    const row = this.searchNodesByNameStmt.get(name, type, this.namespace) as NodeRow | undefined;
-    return row ? nodeFromRow(row) : null;
+  getNodeByName(name: string, type?: string): Node | null {
+    return this.getNodeByNameInScopes(name, [this.namespace], type);
   }
 
   getNodesByType(type: string, limit: number = 100): Node[] {
@@ -360,16 +354,29 @@ export class StateTree {
     return row ? nodeFromRow(row) : null;
   }
 
-  getNodeByNameInScopes(name: string, scopes: readonly string[]): Node | null {
+  getNodeByNameInScopes(name: string, scopes: readonly string[], type?: string): Node | null {
     if (scopes.length === 0) return null;
-    if (this.isSingleDefaultScope(scopes)) return this.getNodeByName(name);
+    // Common single-namespace hits use the existing (namespace, name) index.
+    // Across scopes, a normalized match can outrank a literal match.
+    if (this.isSingleDefaultScope(scopes)) {
+      const row = (type === undefined
+        ? this.getNodeByNameStmt.get(name, this.namespace)
+        : this.searchNodesByNameStmt.get(name, type, this.namespace)) as NodeRow | undefined;
+      if (row) return nodeFromRow(row);
+    }
+
+    // SQLite NOCASE cannot reproduce Unicode NFKC. Read only IDs and names
+    // within the requested scopes/type, then hydrate matching rows in one batch.
     const { clause, params } = this.scopeWhere(scopes);
-    const rows = this.db.prepare(
-      `SELECT * FROM nodes WHERE name = ? AND ${clause} AND archived = 0`
-    ).all(name, ...params) as NodeRow[];
-    if (rows.length === 0) return null;
-    const resolved = resolveScopedNodes(rows.map(nodeFromRow));
-    return resolved[0] ?? null;
+    const filter = type === undefined ? '' : ' AND type = ?';
+    if (type !== undefined) params.push(type);
+    const candidates = this.db.prepare(
+      `SELECT id, name FROM nodes WHERE ${clause} AND archived = 0${filter}`
+    ).all(...params) as Pick<NodeRow, 'id' | 'name'>[];
+    const key = normalizeName(name);
+    const ids = candidates.filter(row => normalizeName(row.name) === key).map(row => row.id);
+    const nodes = this.getNodesByIdsInScopes(ids, scopes);
+    return resolveScopedNodes(nodes)[0] ?? null;
   }
 
   getNodesByTypeInScopes(type: string, scopes: readonly string[], limit: number = 100): Node[] {
@@ -924,6 +931,10 @@ export class StateTree {
   }
 
   private fireCallbacks(nodeIds: string[]): void {
+    this.db.afterCommit(() => this.notifyCommitted(nodeIds));
+  }
+
+  private notifyCommitted(nodeIds: string[]): void {
     for (const cb of this.onMutateCallbacks) {
       try {
         const maybePromise = cb(nodeIds);

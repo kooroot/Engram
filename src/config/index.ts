@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ConfigSchema, type Config } from './schema.js';
@@ -18,20 +17,6 @@ export interface ConfigOverrides {
 }
 
 /**
- * Resolve default dataDir when neither explicit override nor ENGRAM_DATA_DIR is set:
- * preserves existing `./data/engram.db` setups for backward compatibility, and
- * otherwise defaults to `~/.engram` so running CLI/MCP from different working
- * directories always shares one memory database (periphery-10).
- */
-function resolveDefaultDataDir(dbFilename: string): string {
-  const legacyLocal = path.resolve(process.cwd(), 'data', dbFilename);
-  if (fs.existsSync(legacyLocal)) {
-    return path.resolve(process.cwd(), 'data');
-  }
-  return path.join(os.homedir(), '.engram');
-}
-
-/**
  * Precedence (highest → lowest): explicit overrides > env vars > engram.env file > defaults.
  * Programmatic overrides must win so request-scoped settings (e.g., namespace
  * per REST request) aren't clobbered by ambient env. The env file is auto-loaded
@@ -41,14 +26,13 @@ function resolveDefaultDataDir(dbFilename: string): string {
 export function loadConfig(overrides: ConfigOverrides = {}): Config {
   autoLoadEngramEnv(overrides.dataDir);
   const env = process.env;
-  const dbFilename = overrides.dbFilename ?? env['ENGRAM_DB_FILENAME'] ?? 'engram.db';
   const explicitDataDir = overrides.dataDir ?? env['ENGRAM_DATA_DIR'];
   const embeddingProvider = overrides.embedding?.provider ?? env['ENGRAM_EMBEDDING_PROVIDER'];
   const explicitDimension = overrides.embedding?.dimension
     ?? (env['ENGRAM_EMBEDDING_DIMENSION'] ? Number(env['ENGRAM_EMBEDDING_DIMENSION']) : undefined);
 
   const raw = {
-    dataDir: explicitDataDir ?? resolveDefaultDataDir(dbFilename),
+    dataDir: explicitDataDir ?? path.join(os.homedir(), '.engram'),
     dbFilename: overrides.dbFilename ?? env['ENGRAM_DB_FILENAME'],
     vecDbFilename: overrides.vecDbFilename ?? env['ENGRAM_VEC_DB_FILENAME'],
     namespace: overrides.namespace ?? env['ENGRAM_NAMESPACE'],

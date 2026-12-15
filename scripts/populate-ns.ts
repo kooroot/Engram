@@ -3,7 +3,9 @@
 import { createEngramCore } from '../src/service.js';
 
 const which = process.argv[2];
-const core = createEngramCore();
+const dataDir = process.env.ENGRAM_DATA_DIR;
+if (!dataDir?.trim()) throw new Error('Set ENGRAM_DATA_DIR to a test directory before populating fixtures.');
+const core = createEngramCore({ dataDir, embedding: { provider: 'none' } }, { disableAutoEmbed: true });
 console.log(`populating namespace: ${core.config.namespace}`);
 
 if (which === 'personal') {

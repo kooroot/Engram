@@ -702,7 +702,7 @@ export class OAuth2Server {
       return c.html(`<!doctype html>
 <html><head><title>Authorize Engram MCP</title></head>
 <body style="font-family:system-ui;max-width:480px;margin:3rem auto;padding:1rem">
-  <h2>Authorize Engram v2 Access</h2>
+  <h2>Authorize Engram Access</h2>
   <p>Client <strong>${escapeHtml(client.client_id)}</strong> (agent: <code>${escapeHtml(client.agent_id)}</code>) requests access:</p>
   <ul>
     <li>Read scopes: <code>${escapeHtml(client.read_scopes.join(', '))}</code></li>

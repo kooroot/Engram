@@ -8,15 +8,21 @@
  * 5. Graph traversal depth 2
  * 6. Event log integrity
  */
+import assert from 'node:assert/strict';
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createEngramCore, semanticSearch, getContext } from '../src/service.js';
 import { detectDuplicates } from '../src/engine/conflict-resolver.js';
 import { traverseGraph } from '../src/engine/graph-traversal.js';
 
 // Use local embedding provider with small dimension for fast testing
-process.env['ENGRAM_EMBEDDING_PROVIDER'] = 'local';
+process.env.ENGRAM_NO_ENV_FILE = '1';
+using dir = mkdtempDisposableSync(join(tmpdir(), 'engram-verify-'));
 
 const core = createEngramCore({
-  embedding: { provider: 'local', dimension: 128 } as any,
+  dataDir: dir.path, dbFilename: 'engram.db', vecDbFilename: 'engram-vec.db',
+  embedding: { provider: 'local', dimension: 128 },
 });
 
 console.log('Config: provider=', core.config.embedding.provider, 'dim=', core.config.embedding.dimension);
@@ -31,14 +37,16 @@ const { results } = core.stateTree.mutate([
 ]);
 
 // Wait for async auto-embedding to complete
-await new Promise(r => setTimeout(r, 500));
+await core.stateTree.drainCallbacks();
 
 const embeddingCount = core.vecDb.db
   .prepare('SELECT COUNT(*) as n FROM embeddings').get() as { n: number };
+assert.equal(embeddingCount.n, 3);
 console.log(`  Embeddings stored: ${embeddingCount.n} (expected: 3)`);
 
 console.log('\n--- Test 2: Semantic search ---');
 const semantic = await semanticSearch(core, 'engineer platform', 3);
+assert.ok(semantic.length > 0);
 console.log(`  Semantic results for "engineer platform": ${semantic.length}`);
 for (const n of semantic) {
   console.log(`    - ${n.name} [${n.type}]: ${n.summary}`);
@@ -55,7 +63,8 @@ const hybridCtx = await getContext(core, { topic: 'AI memory', strategy: 'hybrid
 console.log(`  Hybrid strategy: ${hybridCtx.length} chars`);
 
 console.log('\n--- Test 4: Conflict resolver ---');
-const dupes = detectDuplicates(core.stateTree, 'person', 'TestAlice');
+const dupes = detectDuplicates(core.stateTree, 'person', ' testALICE ');
+assert.equal(dupes[0]?.similarity, 'exact');
 console.log(`  Duplicates for "TestAlice" (person): ${dupes.length}, match: ${dupes[0]?.similarity ?? 'none'}`);
 
 console.log('\n--- Test 5: Graph traversal depth 2 ---');
@@ -72,6 +81,7 @@ console.log(`  From TestAlice depth=2 nodes: ${trv.nodes.map(n => n.name).join('
 
 console.log('\n--- Test 6: Event log integrity ---');
 const integrity = core.eventLog.verifyIntegrity();
+assert.equal(integrity.valid, true);
 console.log(`  Chain valid: ${integrity.valid}`);
 
 console.log('\n--- Test 7: Final stats ---');

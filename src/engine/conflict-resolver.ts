@@ -18,7 +18,7 @@ export function detectDuplicates(
   const candidates: DuplicateCandidate[] = [];
 
   // Exact name + type match
-  const byName = stateTree.getNodeByName(name);
+  const byName = stateTree.getNodeByName(name, type) ?? stateTree.getNodeByName(name);
   if (byName && byName.type === type && !byName.archived) {
     candidates.push({ existing: byName, similarity: 'exact' });
     return candidates;

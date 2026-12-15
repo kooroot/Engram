@@ -6,6 +6,7 @@
  * (`packages/engram`) and composed with external `PolicyGateLive` or `hub_*`
  * tool modules via `Layer.merge` / `Layer.provide` without modifying Engram.
  */
+import * as commands from '../service/commands.js';
 import { Context, Effect, Layer, Schema } from 'effect';
 import type { ConfigOverrides } from '../config/index.js';
 import {
@@ -13,9 +14,7 @@ import {
   getContext,
   getContextBrief,
   getStatus,
-  pinRule,
   runMaintenanceCycle,
-  writeHandoff,
   type ContextStrategy,
   type CreateCoreOptions,
   type EngramCore,
@@ -238,22 +237,7 @@ export function buildEngramService(
         const ns = yield* wrapSync('INVALID_NAMESPACE', () => resolveTargetNs(caller, input.namespace));
         yield* policy.authorize(caller, 'mutate_state', { ...input, namespace: ns });
         return yield* wrapAsync('MUTATE_FAILED', async () => {
-          const { value, replayed } = await core.idempotencyStore.run(
-            input.idempotency_key,
-            ns,
-            'mutate_state',
-            () => {
-              const scoped = core.forNamespace(ns);
-              const res = scoped.stateTree.mutate(input.operations, {
-                source_agent: caller.agentId,
-                role: caller.role ?? null,
-                task_id: input.task_id ?? caller.taskId ?? null,
-              });
-              for (const r of res.results) core.cache.invalidateNode(r.node_id);
-              core.cache.invalidateNamespace(ns);
-              return res;
-            },
-          );
+          const { value, replayed } = await commands.mutate(core.forNamespace(ns), caller, input);
           return replayed ? { ...value, idempotent_replay: true } : value;
         });
       }),
@@ -263,25 +247,7 @@ export function buildEngramService(
         const ns = yield* wrapSync('INVALID_NAMESPACE', () => resolveTargetNs(caller, input.namespace));
         yield* policy.authorize(caller, 'link_entities', { ...input, namespace: ns });
         return yield* wrapAsync('LINK_FAILED', async () => {
-          const { value, replayed } = await core.idempotencyStore.run(
-            input.idempotency_key,
-            ns,
-            'link_entities',
-            () => {
-              const scoped = core.forNamespace(ns);
-              const res = scoped.stateTree.link(input.operations, {
-                source_agent: caller.agentId,
-                role: caller.role ?? null,
-                task_id: input.task_id ?? caller.taskId ?? null,
-              });
-              for (const op of input.operations) {
-                if ('source_id' in op && op.source_id) core.cache.invalidateNode(op.source_id);
-                if ('target_id' in op && op.target_id) core.cache.invalidateNode(op.target_id);
-              }
-              core.cache.invalidateNamespace(ns);
-              return res;
-            },
-          );
+          const { value, replayed } = await commands.link(core.forNamespace(ns), caller, input);
           return replayed ? { ...value, idempotent_replay: true } : value;
         });
       }),
@@ -291,23 +257,7 @@ export function buildEngramService(
         const ns = yield* wrapSync('INVALID_NAMESPACE', () => resolveTargetNs(caller, input.namespace));
         yield* policy.authorize(caller, 'merge_nodes', { ...input, namespace: ns });
         return yield* wrapAsync('MERGE_FAILED', async () => {
-          const { value } = await core.idempotencyStore.run(
-            input.idempotency_key,
-            ns,
-            'merge_nodes',
-            () => {
-              const scoped = core.forNamespace(ns);
-              const res = scoped.stateTree.mergeNodes(input.source_id, input.target_id, {
-                source_agent: caller.agentId,
-                role: caller.role ?? null,
-                task_id: input.task_id ?? caller.taskId ?? null,
-              });
-              core.cache.invalidateNode(input.source_id);
-              core.cache.invalidateNode(input.target_id);
-              core.cache.invalidateNamespace(ns);
-              return res;
-            },
-          );
+          const { value } = await commands.merge(core.forNamespace(ns), caller, input);
           return value;
         });
       }),
@@ -317,20 +267,7 @@ export function buildEngramService(
         const ns = yield* wrapSync('INVALID_NAMESPACE', () => resolveTargetNs(caller, input.namespace));
         yield* policy.authorize(caller, 'log_event', { ...input, namespace: ns });
         return yield* wrapAsync('LOG_EVENT_FAILED', async () => {
-          const { value } = await core.idempotencyStore.run(
-            input.idempotency_key,
-            ns,
-            'log_event',
-            () => core.forNamespace(ns).eventLog.append({
-              type: input.type,
-              source: input.source ?? 'agent',
-              session_id: input.session_id,
-              content: input.content,
-              agent_id: caller.agentId,
-              role: input.role ?? caller.role ?? null,
-              task_id: input.task_id ?? caller.taskId ?? null,
-            }),
-          );
+          const { value } = await commands.logEvent(core.forNamespace(ns), caller, input);
           return value;
         });
       }),
@@ -387,22 +324,7 @@ export function buildEngramService(
         const ns = yield* wrapSync('INVALID_NAMESPACE', () => resolveTargetNs(caller, input.namespace));
         yield* policy.authorize(caller, 'engram_handoff_pack', { ...input, mode: 'write', namespace: ns });
         return yield* wrapAsync('HANDOFF_WRITE_FAILED', async () => {
-          const { value } = await core.idempotencyStore.run(
-            input.idempotency_key,
-            ns,
-            'engram_handoff_pack',
-            () => writeHandoff(core, {
-              task_id: input.task_id,
-              namespace: ns,
-              from_agent: caller.agentId,
-              from_role: input.from_role ?? caller.role ?? null,
-              to_role: input.to_role ?? null,
-              status: input.status ?? 'handoff',
-              summary: input.summary,
-              artifacts: input.artifacts ?? [],
-              open_issues: input.open_issues ?? [],
-            }),
-          );
+          const { value } = await commands.handoff(core.forNamespace(ns), caller, input);
           return value;
         });
       }),
@@ -424,22 +346,7 @@ export function buildEngramService(
         const scope = yield* wrapSync('INVALID_NAMESPACE', () => assertValidNamespace(input.scope ?? 'global'));
         yield* policy.authorize(caller, 'engram_pin_rule', { ...input, namespace: scope, scope });
         return yield* wrapAsync('PIN_RULE_FAILED', async () => {
-          const { value } = await core.idempotencyStore.run(
-            input.idempotency_key,
-            scope,
-            'engram_pin_rule',
-            () => pinRule(core, {
-              name: input.name,
-              summary: input.summary,
-              scope,
-              properties: input.properties,
-              attribution: {
-                source_agent: caller.agentId,
-                role: caller.role ?? null,
-                task_id: input.task_id ?? caller.taskId ?? null,
-              },
-            }),
-          );
+          const { value } = await commands.pin(core, caller, input);
           return value;
         });
       }),

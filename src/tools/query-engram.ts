@@ -3,7 +3,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { StateTree } from '../db/state-tree.js';
 import type { Node, Edge } from '../types/index.js';
 import { traverseGraph } from '../engine/graph-traversal.js';
-import { buildContext, estimateTokens } from '../engine/context-builder.js';
+import { buildContext, tokenCharBudget } from '../engine/context-builder.js';
 import { authorizeCaller } from '../policy/index.js';
 import {
   formatToolError,
@@ -27,7 +27,7 @@ const queryInputSchema = {
   format: z.enum(['json', 'text']).default('json')
     .describe('json = structured response; text = compact LLM-ready serialization'),
   max_tokens: z.number().min(100).max(8000).optional()
-    .describe('Token budget; when set, truncates lowest-confidence nodes to fit'),
+    .describe('Estimated token limit including JSON metadata. Prioritizes nodes before edges.'),
   include_properties: z.boolean().default(true)
     .describe('Include raw properties in response; set false to save tokens'),
   namespace: z.string().max(64).optional().describe('Optional single scope/namespace override'),
@@ -35,7 +35,7 @@ const queryInputSchema = {
     .describe('Optional multi-scope read list'),
 };
 
-export function registerQueryEngramV2(server: McpServer, ctx: ToolRuntimeContext): void {
+export function registerQueryEngram(server: McpServer, ctx: ToolRuntimeContext): void {
   server.registerTool('query_engram', {
     description:
       'Query the Cognitive State Tree across one or more scopes. ' +
@@ -52,19 +52,6 @@ export function registerQueryEngramV2(server: McpServer, ctx: ToolRuntimeContext
         read_scopes: scopes,
       });
       return executeQuery(ctx.core.stateTree, input, scopes);
-    } catch (err) {
-      return formatToolError(err);
-    }
-  });
-}
-
-export function registerQueryEngram(server: McpServer, stateTree: StateTree): void {
-  server.registerTool('query_engram', {
-    description: 'Query the Cognitive State Tree. Lookup nodes by ID/name/type, or traverse the graph from a starting node.',
-    inputSchema: queryInputSchema,
-  }, async (input) => {
-    try {
-      return executeQuery(stateTree, input, [stateTree.ns]);
     } catch (err) {
       return formatToolError(err);
     }
@@ -99,9 +86,9 @@ function executeQuery(
   if (node_id || node_name) {
     const node = node_id
       ? (isMultiScope ? stateTree.getNodeInScopes(node_id, scopes) : stateTree.getNode(node_id))
-      : (isMultiScope ? stateTree.getNodeByNameInScopes(node_name!, scopes) : stateTree.getNodeByName(node_name!));
+      : stateTree.getNodeByNameInScopes(node_name!, scopes, node_type);
 
-    if (!node) {
+    if (!node || (node_type !== undefined && node.type !== node_type)) {
       return {
         content: [{
           type: 'text' as const,
@@ -220,49 +207,40 @@ function renderResult(nodes: Node[], edges: Edge[], depthReached: number, opts: 
       : b.updated_at.localeCompare(a.updated_at),
   );
 
-  const nodeStrs = sorted.map(n => JSON.stringify(n));
-  const edgeStrs = edges.map(e => JSON.stringify(e));
-
-  const rankOf = new Map<string, number>();
-  sorted.forEach((n, i) => rankOf.set(n.id, i));
-  const edgeMinK = edges.map(e => {
-    const rs = rankOf.get(e.source_id);
-    const rt = rankOf.get(e.target_id);
-    if (rs === undefined && rt === undefined) return Infinity;
-    return Math.min(rs ?? Infinity, rt ?? Infinity) + 1;
+  const selected: string[] = [];
+  const links: string[] = [];
+  const kept = new Set<string>();
+  const metadata = (count: number, truncated: boolean) => ({
+    total_nodes: count, depth_reached: depthReached,
+    ...(truncated ? { truncated: true, original_count: sorted.length } : {}),
   });
+  const encode = (meta: ReturnType<typeof metadata>) =>
+    `{"nodes":[${selected.join(',')}],"edges":[${links.join(',')}],"meta":${JSON.stringify(meta)}}`;
+  // Reserve the longest possible envelope. Only whole JSON entries may be added.
+  let remaining = tokenCharBudget(opts.max_tokens) - encode(metadata(sorted.length, true)).length;
+  function append(items: string[], item: unknown): boolean {
+    const json = JSON.stringify(item);
+    const cost = json.length + (items.length ? 1 : 0);
+    if (cost > remaining) return false;
+    items.push(json);
+    remaining -= cost;
+    return true;
+  }
 
-  const metaStr = (k: number, truncated: boolean) => JSON.stringify({
-    total_nodes: k,
-    depth_reached: depthReached,
-    ...(truncated ? { truncated: true, original_count: shaped.length } : {}),
-  });
-
-  const assemble = (k: number): string => {
-    const keptNodes = nodeStrs.slice(0, k);
-    const keptEdges: string[] = [];
-    for (let i = 0; i < edgeStrs.length; i++) {
-      if (edgeMinK[i]! <= k) keptEdges.push(edgeStrs[i]!);
+  let compacted = false;
+  for (const node of sorted) {
+    if (!append(selected, node)) {
+      // Preserve a usable reference for a large node without returning partial JSON.
+      compacted = true;
+      const { id, type, name, namespace } = node;
+      if (!append(selected, { id, type, name, namespace })) continue;
     }
-    const truncated = k < sorted.length;
-    return `{"nodes":[${keptNodes.join(',')}],"edges":[${keptEdges.join(',')}],"meta":${metaStr(k, truncated)}}`;
-  };
-  const fits = (k: number): boolean =>
-    estimateTokens(assemble(k)) <= opts.max_tokens!;
-
-  if (sorted.length > 0 && fits(sorted.length)) return assemble(sorted.length);
-
-  let lo = 1;
-  let hi = sorted.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (fits(mid)) lo = mid;
-    else hi = mid - 1;
+    kept.add(node.id);
   }
-  if (sorted.length === 0) {
-    return `{"nodes":[],"edges":[],"meta":${metaStr(0, true)}}`;
+  for (const edge of edges) {
+    if (kept.has(edge.source_id) || kept.has(edge.target_id)) append(links, edge);
   }
-  return assemble(Math.max(1, lo));
+  return encode(metadata(selected.length, compacted || links.length < edges.length));
 }
 
 function stripProperties(node: Node): Node {

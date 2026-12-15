@@ -7,7 +7,7 @@
  *   - authz-13: per-agent MCP session cap prevents cross-agent session eviction DoS
  *   - authz-14 / storage-12 / storage-13: namespace-scoped idempotency + payload-hash conflict + maintenance pruning
  *   - storage-15/16/19/20: transactional vector writes, Ollama 768 default dim, properties size cap, true LRU cache
- *   - periphery-10/16: default dataDir ~/.engram (with legacy ./data fallback) & 0600 DB permissions
+ *   - periphery-10/16: default dataDir ~/.engram & 0600 DB permissions
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -238,7 +238,7 @@ describe('P2 Hardening, Storage Polish & DX', () => {
       const ollamaCustom = loadConfig({ dataDir: tmpDir, embedding: { provider: 'ollama', dimension: 1024 } });
       expect(ollamaCustom.embedding.dimension).toBe(1024);
 
-      // periphery-10: default dataDir is ~/.engram when no ./data/engram.db exists in cwd
+      // periphery-10: default dataDir is ~/.engram in any working directory
       const prevData = process.env['ENGRAM_DATA_DIR'];
       delete process.env['ENGRAM_DATA_DIR'];
       try {

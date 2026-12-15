@@ -390,27 +390,18 @@ describe('P0 Audit Fixes (Security + Data Integrity + Privacy)', () => {
     const workerScript = path.join(tmpDir, 'worker.mjs');
     const dbModUrl = new URL('../../dist/service.js', import.meta.url).href;
 
-    // Only run subprocess check if dist/ is present (or run via current runtime)
+    // The Node job builds dist before exercising the published entry point.
     const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
     const srcServicePath = path.resolve(process.cwd(), 'src/service.ts');
-    const cmd = isBun ? process.execPath : process.execPath;
+    const cmd = process.execPath;
     const workerNames = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf', 'Hotel'];
-    const scriptBody = isBun
-      ? `import { createEngramCore } from ${JSON.stringify(srcServicePath)};
-         const label = process.argv[2];
-         const core = createEngramCore({ dataDir: ${JSON.stringify(freshDir)}, namespace: 'default' }, { disableAutoEmbed: true });
-         core.stateTree.mutate([{ op: 'create', type: 'fact', name: label, summary: 'created by ' + label }], { source_agent: 'agent-' + label });
-         await core.closeAsync();`
-      : `import { createEngramCore } from ${JSON.stringify(dbModUrl)};
-         const label = process.argv[2];
-         const core = createEngramCore({ dataDir: ${JSON.stringify(freshDir)}, namespace: 'default' }, { disableAutoEmbed: true });
-         core.stateTree.mutate([{ op: 'create', type: 'fact', name: label, summary: 'created by ' + label }], { source_agent: 'agent-' + label });
-         await core.closeAsync();`;
-
-    // Skip Node half only if dist/ has not been built yet
-    if (!isBun && !fs.existsSync(path.resolve(process.cwd(), 'dist/service.js'))) {
-      return;
-    }
+    const scriptBody = `import { createEngramCore } from ${JSON.stringify(isBun ? srcServicePath : dbModUrl)};
+      const label = process.argv[2];
+      const core = createEngramCore({ dataDir: ${JSON.stringify(freshDir)}, namespace: 'default' }, { disableAutoEmbed: true });
+      core.stateTree.mutate([{ op: 'create', type: 'fact', name: label, summary: 'created by ' + label }], { source_agent: 'agent-' + label });
+      await core.idempotencyStore.run('shared-key', 'default', 'log_event', () =>
+        core.eventLog.append({ type: 'action', source: 'agent', content: { worker: label } }));
+      await core.closeAsync();`;
 
     fs.writeFileSync(workerScript, scriptBody);
     const workers = workerNames.map((label) => new Promise<{ code: number; stderr: string }>((resolve) => {
@@ -440,6 +431,9 @@ describe('P0 Audit Fixes (Security + Data Integrity + Privacy)', () => {
 
       const nodes = verifyCore.stateTree.getNodesByType('fact', 20);
       expect(nodes).toHaveLength(8);
+      expect(verifyCore.db.prepare("SELECT count(*) AS n FROM events WHERE type = 'action'").get())
+        .toMatchObject({ n: 1 });
+      expect(verifyCore.eventLog.verifyIntegrity().valid).toBe(true);
     } finally {
       await verifyCore.closeAsync();
     }

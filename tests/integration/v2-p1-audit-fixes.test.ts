@@ -328,35 +328,47 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
     const serviceEntry = isBun
       ? path.resolve(process.cwd(), 'src/service.ts')
       : new URL('../../dist/service.js', import.meta.url).href;
-    if (isBun || fs.existsSync(path.resolve(process.cwd(), 'dist/service.js'))) {
-      const holder = spawn(process.execPath, [
-        '-e',
-        `import { createEngramCore } from ${JSON.stringify(serviceEntry)};
-         const c = createEngramCore({ dataDir: ${JSON.stringify(tmpDir)} }, { disableAutoEmbed: true });
-         console.log('HOLDER_READY');
-         setInterval(() => {}, 1000);`,
-      ], { env: { ...process.env, ENGRAM_NO_ENV_FILE: '1' } });
+    const holder = spawn(process.execPath, [
+      '-e',
+      `import { createEngramCore } from ${JSON.stringify(serviceEntry)};
+       const c = createEngramCore({ dataDir: ${JSON.stringify(tmpDir)} }, { disableAutoEmbed: true });
+       console.log('HOLDER_READY');
+       setInterval(() => {}, 1000);`,
+    ], { env: { ...process.env, ENGRAM_NO_ENV_FILE: '1' } });
+    const closed = new Promise<void>(resolve => holder.once('close', () => resolve()));
+    try {
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('holder start timeout')), 5000);
-        holder.stdout.once('data', () => { clearTimeout(timer); resolve(); });
+        const timer = setTimeout(() => reject(new Error('holder start timeout')), 4000);
+        let output = '';
+        holder.stdout.on('data', chunk => {
+          output += String(chunk);
+          if (output.includes('HOLDER_READY')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        holder.once('error', reject);
+        holder.once('close', () => {
+          clearTimeout(timer);
+          reject(new Error('holder exited before opening the database'));
+        });
       });
-
-      try {
-        await expect(runRestore(core, { id: snap.id, yes: true, noSafetyBackup: true }))
-          .rejects.toThrow(/another process currently has the Engram database open/i);
-      } finally {
-        holder.kill('SIGKILL');
-        await new Promise(r => holder.once('exit', r));
-      }
-
-      // Now that the live holder exited, restore succeeds cleanly!
-      const core2 = createEngramCore({ dataDir: tmpDir, namespace: 'proj:reset' }, { disableAutoEmbed: true });
-      await runRestore(core2, { id: snap.id, yes: true, noSafetyBackup: true });
-      const verify = createEngramCore({ dataDir: tmpDir, namespace: 'proj:reset' }, { disableAutoEmbed: true });
-      expect(verify.stateTree.getNode(nodeId)?.name).toBe('Temp Fact');
-      await verify.closeAsync();
-    } else {
+      await expect(runRestore(core, { id: snap.id, yes: true, noSafetyBackup: true }))
+        .rejects.toThrow(/another process currently has the Engram database open/i);
+    } finally {
+      holder.kill('SIGKILL');
+      await closed;
       await core.closeAsync();
+    }
+
+    const core2 = createEngramCore({ dataDir: tmpDir, namespace: 'proj:reset' }, { disableAutoEmbed: true });
+    await runRestore(core2, { id: snap.id, yes: true, noSafetyBackup: true });
+    await core2.closeAsync(); // CLI withCore also closes its resource in finally.
+    const verify = createEngramCore({ dataDir: tmpDir, namespace: 'proj:reset' }, { disableAutoEmbed: true });
+    try {
+      expect(verify.stateTree.getNode(nodeId)?.name).toBe('Temp Fact');
+    } finally {
+      await verify.closeAsync();
     }
   });
 

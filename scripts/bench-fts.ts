@@ -1,24 +1,25 @@
-/* eslint-disable no-console */
-/**
- * Benchmark: FTS5 vs linear JS filter at varying graph sizes.
- * Run: ENGRAM_DATA_DIR=/tmp/engram-bench npx tsx scripts/bench-fts.ts
- */
-import { createEngramCore } from '../src/service.js';
-import { searchNodes } from '../src/service.js';
+/** Run with bun scripts/bench-fts.ts. Each run owns a fresh, disposable DB. */
+import { mkdtempDisposableSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createEngramCore, searchNodes } from '../src/service.js';
+import type { CreateNodeOp } from '../src/types/index.js';
 
-const core = createEngramCore();
+process.env.ENGRAM_NO_ENV_FILE = '1';
+using dir = mkdtempDisposableSync(join(tmpdir(), 'engram-fts-'));
+const core = createEngramCore({
+  dataDir: dir.path, dbFilename: 'engram.db', vecDbFilename: 'engram-vec.db',
+  embedding: { provider: 'none' },
+}, { disableAutoEmbed: true });
 const stateTree = core.stateTree;
-
-// Ensure fresh state
-core.db.prepare('DELETE FROM nodes').run();
-core.db.prepare('DELETE FROM events').run();
 
 const sizes = [100, 1000, 10_000];
 
+let populated = 0;
 for (const n of sizes) {
   // Populate n nodes
-  const ops: any[] = [];
-  for (let i = 0; i < n; i++) {
+  const ops: CreateNodeOp[] = [];
+  for (let i = populated; i < n; i++) {
     ops.push({
       op: 'create',
       type: i % 5 === 0 ? 'person' : i % 5 === 1 ? 'project' : i % 5 === 2 ? 'concept' : i % 5 === 3 ? 'rule' : 'fact',
@@ -33,6 +34,8 @@ for (const n of sizes) {
   for (let i = 0; i < ops.length; i += BATCH) {
     stateTree.mutate(ops.slice(i, i + BATCH));
   }
+
+  populated = n;
 
   // Run FTS search several times and measure
   const queries = ['engineer', 'platform', 'domain5', 'entity42'];
