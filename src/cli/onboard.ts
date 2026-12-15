@@ -1000,16 +1000,22 @@ async function installClaudeHooks(dataDir: string, engramBin: string): Promise<v
 
   const hooks = (settings['hooks'] ?? {}) as Record<string, unknown[]>;
 
-  // Remove any existing engram hook entry from an event array, then optionally add ours.
+  // Remove any existing engram hook entry (matching either exact installed paths
+  // or legacy ~/.engram/hooks/ substring; periphery-18).
+  const claudeScriptPaths = new Set([sessionStartPath, promptInjectPath, stopAutosavePath]);
   function stripEngramHooks(event: string): void {
     if (!Array.isArray(hooks[event])) return;
     hooks[event] = (hooks[event] as Array<Record<string, unknown>>).filter(h => {
       const cmds = (h['hooks'] as Array<Record<string, unknown>>) ?? [];
-      return !cmds.some(c => typeof c['command'] === 'string'
-        && (c['command'] as string).includes('.engram/hooks/')
-        // Only strip claude-scoped hooks here; leave codex/gemini alone
-        && !(c['command'] as string).includes('.engram/hooks/codex/')
-        && !(c['command'] as string).includes('.engram/hooks/gemini/'));
+      return !cmds.some(c => {
+        if (typeof c['command'] !== 'string') return false;
+        const cmd = c['command'] as string;
+        if ([...claudeScriptPaths].some(p => cmd.includes(p))) return true;
+        return cmd.includes('.engram/hooks/')
+          // Only strip claude-scoped hooks here; leave codex/gemini alone
+          && !cmd.includes('.engram/hooks/codex/')
+          && !cmd.includes('.engram/hooks/gemini/');
+      });
     });
   }
 
@@ -1109,15 +1115,15 @@ async function installCodexHooks(dataDir: string, engramBin: string): Promise<vo
   // Codex config `timeout` is in SECONDS (per codex hooks docs).
   mergeEvent('SessionStart', {
     matcher: '',
-    hooks: [{ type: 'command', command: `node ${sessionStartPath}`, timeout: 10 }],
+    hooks: [{ type: 'command', command: `node ${JSON.stringify(sessionStartPath)}`, timeout: 10 }],
   });
   mergeEvent('UserPromptSubmit', {
     matcher: '',
-    hooks: [{ type: 'command', command: `node ${promptInjectPath}`, timeout: 5 }],
+    hooks: [{ type: 'command', command: `node ${JSON.stringify(promptInjectPath)}`, timeout: 5 }],
   });
   mergeEvent('Stop', {
     matcher: '',
-    hooks: [{ type: 'command', command: `node ${stopAutosavePath}`, timeout: 30 }],
+    hooks: [{ type: 'command', command: `node ${JSON.stringify(stopAutosavePath)}`, timeout: 30 }],
   });
 
   hooksConfig['hooks'] = events;
@@ -1267,7 +1273,7 @@ async function installGeminiHooks(dataDir: string, engramBin: string): Promise<v
     hooks: [{
       name: 'engram-session-start',
       type: 'command',
-      command: `node ${sessionStartPath}`,
+      command: `node ${JSON.stringify(sessionStartPath)}`,
       timeout: 10000,
     }],
   });
@@ -1276,7 +1282,7 @@ async function installGeminiHooks(dataDir: string, engramBin: string): Promise<v
     hooks: [{
       name: 'engram-session-end-autosave',
       type: 'command',
-      command: `node ${sessionEndPath}`,
+      command: `node ${JSON.stringify(sessionEndPath)}`,
       timeout: 30000,
     }],
   });

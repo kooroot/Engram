@@ -52,6 +52,7 @@ export function registerLogEventV2(server: McpServer, ctx: ToolRuntimeContext): 
           });
           return { event_id: event.id, timestamp: event.timestamp, namespace };
         },
+        { type: input.type, source: input.source, session_id: input.session_id, content: input.content },
       );
 
       return {

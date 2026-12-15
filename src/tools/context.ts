@@ -7,6 +7,7 @@ import {
   type PolicyHookService,
 } from '../policy/index.js';
 import { normalizeReadScopes } from '../engine/scopes.js';
+import { IdempotencyConflictError } from '../db/idempotency.js';
 
 export const NAMESPACE_REGEX = /^[a-zA-Z0-9_\-.:]+$/;
 
@@ -94,6 +95,15 @@ export function formatToolError(err: unknown): {
       content: [{
         type: 'text' as const,
         text: JSON.stringify({ error: pe.code, message: pe.message }),
+      }],
+      isError: true,
+    };
+  }
+  if (err instanceof IdempotencyConflictError) {
+    return {
+      content: [{
+        type: 'text' as const,
+        text: JSON.stringify({ error: err.code, message: err.message }),
       }],
       isError: true,
     };

@@ -135,18 +135,21 @@ export class VectorStore {
       );
     }
 
-    this.insertEmbeddingStmt.run({
-      id,
-      source_type: params.source_type,
-      source_id: params.source_id,
-      text: params.text,
-      namespace: this.namespace,
-    });
+    const writeTxn = this.db.transaction(() => {
+      this.insertEmbeddingStmt.run({
+        id,
+        source_type: params.source_type,
+        source_id: params.source_id,
+        text: params.text,
+        namespace: this.namespace,
+      });
 
-    if (this.vecEnabled && this.insertVecStmt) {
-      const buffer = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
-      this.insertVecStmt.run(id, buffer);
-    }
+      if (this.vecEnabled && this.insertVecStmt) {
+        const buffer = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
+        this.insertVecStmt.run(id, buffer);
+      }
+    });
+    writeTxn.immediate();
 
     return id;
   }
@@ -203,18 +206,21 @@ export class VectorStore {
   }
 
   removeBySource(sourceType: string, sourceId: string): number {
-    const existing = this.getBySourceStmt.all(
-      sourceType, sourceId, this.namespace
-    ) as Array<{ id: string }>;
+    const removeTxn = this.db.transaction(() => {
+      const existing = this.getBySourceStmt.all(
+        sourceType, sourceId, this.namespace
+      ) as Array<{ id: string }>;
 
-    for (const row of existing) {
-      this.deleteEmbeddingStmt.run(row.id, this.namespace);
-      if (this.vecEnabled && this.deleteVecStmt) {
-        this.deleteVecStmt.run(row.id);
+      for (const row of existing) {
+        this.deleteEmbeddingStmt.run(row.id, this.namespace);
+        if (this.vecEnabled && this.deleteVecStmt) {
+          this.deleteVecStmt.run(row.id);
+        }
       }
-    }
 
-    return existing.length;
+      return existing.length;
+    });
+    return removeTxn.immediate();
   }
 
   search(params: {

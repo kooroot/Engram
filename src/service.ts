@@ -1145,6 +1145,9 @@ export function runMaintenanceCycle(
       core.vectorStore.removeBySource('node', r.id);
     }
   }
+  // storage-13: prune expired idempotency keys (7d) and aged usage logs (90d)
+  try { core.idempotencyStore.prune(); } catch { /* best-effort */ }
+  try { core.usageLog.prune(); } catch { /* best-effort */ }
   let dedup: DedupPassReport | undefined;
   if (opts.dedup) dedup = runDedupPass(core.db, ns, mergeFn, false, tier2);
   let historyCompacted: number | undefined;

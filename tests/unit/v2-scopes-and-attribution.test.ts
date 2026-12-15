@@ -281,9 +281,21 @@ describe('Engram v2 — IdempotencyStore & HandoffStore', () => {
     expect(second.value).toEqual({ node_id: 'n1', version: 1 });
     expect(execCount).toBe(1);
 
+    // Same namespace, different tool -> conflict
     await expect(
-      store.run('idem-1', 'project:b', 'mutate_state', () => ({})),
+      store.run('idem-1', 'project:a', 'link_entities', () => ({})),
     ).rejects.toThrow(IdempotencyConflictError);
+
+    // Same namespace, same tool, DIFFERENT payload -> conflict
+    await store.run('idem-2', 'project:a', 'mutate_state', () => ({ ok: 1 }), { op: 'create', name: 'A' });
+    await expect(
+      store.run('idem-2', 'project:a', 'mutate_state', () => ({ ok: 2 }), { op: 'create', name: 'B' }),
+    ).rejects.toThrow(IdempotencyConflictError);
+
+    // Different namespace -> isolated (no cross-namespace oracle leak!)
+    const otherNs = await store.run('idem-1', 'project:b', 'mutate_state', () => ({ node_id: 'nb1' }));
+    expect(otherNs.replayed).toBe(false);
+    expect(otherNs.value).toEqual({ node_id: 'nb1' });
   });
 
   it('writes and queries ordered task handoffs scoped by namespace', () => {

@@ -15,6 +15,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import type { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { CallerContext } from '../policy/index.js';
 import type { DbAdapter } from '../db/driver.js';
 import { OAuthTokenStore, type ConsumeRefreshResult, type StoredOAuthToken } from '../db/oauth-tokens.js';
@@ -70,6 +71,8 @@ export interface OAuthServerOptions {
   maxDynamicClients?: number;
   /** Maximum pending consent forms / auth codes held in memory at once. Default 500. */
   maxPendingAuth?: number;
+  /** Maximum pending consents / auth codes per single client_id (prevents DoS of global pool). Default 20. */
+  maxPendingAuthPerClient?: number;
   /** Host address the HTTP server is bound to (e.g. "127.0.0.1" vs "0.0.0.0"). */
   bindHost?: string;
   /** Whether reverse-proxy headers (X-Forwarded-Host) are trusted. */
@@ -77,6 +80,7 @@ export interface OAuthServerOptions {
 }
 
 const MAX_REDIRECT_URIS_PER_CLIENT = 10;
+const MAX_OAUTH_BODY_BYTES = 64 * 1024;
 
 function base64UrlSha256(verifier: string): string {
   return createHash('sha256').update(verifier, 'ascii').digest('base64url');
@@ -160,6 +164,7 @@ export function isAllowedRedirectUri(raw: string): boolean {
 export class OAuth2Server {
   private readonly clients = new Map<string, OAuthClientConfig>();
   private readonly dynamicClientIds = new Set<string>();
+  private readonly dynamicClientExpiry = new Map<string, number>();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
   private readonly pendingConsents = new Map<string, PendingConsent>();
   // In-memory fallback stores used only when `opts.db` is omitted
@@ -179,6 +184,7 @@ export class OAuth2Server {
   private readonly dynamicRegistration: boolean;
   private readonly maxDynamicClients: number;
   private readonly maxPendingAuth: number;
+  private readonly maxPendingAuthPerClient: number;
   private readonly trustProxy: boolean;
   readonly isAuthorizeFailClosed: boolean;
 
@@ -196,6 +202,7 @@ export class OAuth2Server {
       ?? (process.env['ENGRAM_OAUTH_DYNAMIC_REGISTRATION'] === '1');
     this.maxDynamicClients = opts.maxDynamicClients ?? 50;
     this.maxPendingAuth = opts.maxPendingAuth ?? 500;
+    this.maxPendingAuthPerClient = opts.maxPendingAuthPerClient ?? 20;
     this.trustProxy = Boolean(opts.trustProxy);
     this.tokenStore = opts.db ? new OAuthTokenStore(opts.db) : null;
 
@@ -459,9 +466,24 @@ export class OAuth2Server {
     };
   }
 
+  private countPendingForClient(clientId: string): { consents: number; codes: number } {
+    let consents = 0;
+    for (const v of this.pendingConsents.values()) {
+      if (v.clientId === clientId) consents++;
+    }
+    let codes = 0;
+    for (const v of this.authCodes.values()) {
+      if (v.clientId === clientId) codes++;
+    }
+    return { consents, codes };
+  }
+
   private issueAuthCode(client: OAuthClientConfig, redirectUri: string, codeChallenge: string): string | null {
     this.sweepExpired();
-    if (this.authCodes.size >= this.maxPendingAuth) {
+    if (
+      this.authCodes.size >= this.maxPendingAuth
+      || this.countPendingForClient(client.client_id).codes >= this.maxPendingAuthPerClient
+    ) {
       return null;
     }
     const code = generateToken('eng_code');
@@ -495,6 +517,13 @@ export class OAuth2Server {
     } else {
       for (const [k, v] of this.memAccessTokens) if (v.expiresAt <= now) this.memAccessTokens.delete(k);
       for (const [k, v] of this.memRefreshTokens) if (v.expiresAt <= now) this.memRefreshTokens.delete(k);
+      for (const [id, exp] of this.dynamicClientExpiry) {
+        if (exp <= now) {
+          this.dynamicClientExpiry.delete(id);
+          this.dynamicClientIds.delete(id);
+          this.clients.delete(id);
+        }
+      }
     }
   }
 
@@ -533,11 +562,17 @@ export class OAuth2Server {
       });
     });
 
-    // Optional RFC 7591 Dynamic Client Registration (explicit opt-in + strict validation + cap)
-    app.post('/register', async (c) => {
+    const oauthBodyLimit = bodyLimit({
+      maxSize: MAX_OAUTH_BODY_BYTES,
+      onError: (c) => c.json({ error: 'invalid_request', error_description: 'Payload too large' }, 413),
+    });
+
+    // Optional RFC 7591 Dynamic Client Registration (explicit opt-in + strict validation + cap + TTL)
+    app.post('/register', oauthBodyLimit, async (c) => {
       if (!this.dynamicRegistration) {
         return c.json({ error: 'registration_disabled', error_description: 'Dynamic client registration is disabled' }, 403);
       }
+      this.sweepExpired();
       if (this.dynamicClientIds.size >= this.maxDynamicClients) {
         return c.json({
           error: 'too_many_clients',
@@ -548,7 +583,8 @@ export class OAuth2Server {
       let body: Record<string, unknown>;
       try {
         body = await c.req.json();
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         return c.json({ error: 'invalid_client_metadata' }, 400);
       }
 
@@ -585,8 +621,11 @@ export class OAuth2Server {
       };
       this.clients.set(clientId, newClient);
       this.dynamicClientIds.add(clientId);
+      const clientExp = Date.now() + this.dynamicClientTtlMs;
       if (this.tokenStore) {
-        this.tokenStore.saveDynamicClient(newClient, Date.now() + this.dynamicClientTtlMs);
+        this.tokenStore.saveDynamicClient(newClient, clientExp);
+      } else {
+        this.dynamicClientExpiry.set(clientId, clientExp);
       }
       return c.json({
         client_id: clientId,
@@ -639,7 +678,10 @@ export class OAuth2Server {
       }
 
       this.sweepExpired();
-      if (this.pendingConsents.size >= this.maxPendingAuth) {
+      if (
+        this.pendingConsents.size >= this.maxPendingAuth
+        || this.countPendingForClient(client.client_id).consents >= this.maxPendingAuthPerClient
+      ) {
         return c.json({ error: 'temporarily_unavailable', error_description: 'Too many pending authorization requests' }, 429);
       }
 
@@ -675,7 +717,7 @@ export class OAuth2Server {
 </body></html>`);
     });
 
-    app.post('/authorize', async (c) => {
+    app.post('/authorize', oauthBodyLimit, async (c) => {
       if (this.isRequestAuthorizeBlocked(c)) {
         return c.json({
           error: 'server_configuration_error',
@@ -718,7 +760,7 @@ export class OAuth2Server {
     });
 
     // OAuth 2.1 Token Endpoint
-    app.post('/token', async (c) => {
+    app.post('/token', oauthBodyLimit, async (c) => {
       let params: Record<string, string> = {};
       const ct = c.req.header('content-type') ?? '';
       try {
@@ -733,7 +775,8 @@ export class OAuth2Server {
             if (typeof v === 'string') params[k] = v;
           }
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         return c.json({ error: 'invalid_request' }, 400);
       }
 
@@ -829,7 +872,7 @@ export class OAuth2Server {
     });
 
     // RFC 7009: OAuth 2.0 Token Revocation Endpoint (authz-06)
-    app.post('/revoke', async (c) => {
+    app.post('/revoke', oauthBodyLimit, async (c) => {
       let params: Record<string, string> = {};
       const ct = c.req.header('content-type') ?? '';
       try {
@@ -844,7 +887,8 @@ export class OAuth2Server {
             if (typeof v === 'string') params[k] = v;
           }
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         return c.json({ error: 'invalid_request' }, 400);
       }
 

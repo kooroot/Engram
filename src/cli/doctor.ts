@@ -10,6 +10,7 @@ import { renderBanner } from './banner.js';
 import { getInstructionStatuses } from './agent-instructions.js';
 
 import { openDatabase, getSqliteDriverInfo } from '../db/driver.js';
+import { EventLog } from '../db/event-log.js';
 import { loadTokensFile, resolveTokensFilePath } from '../auth/tokens.js';
 import { isPublicNonLoopbackUrl } from '../auth/oauth.js';
 
@@ -166,16 +167,21 @@ function fmtSize(bytes: number): string {
 }
 
 async function checkNode(): Promise<CheckResult> {
-  const [majorStr] = process.versions.node.split('.');
+  const bunVer = (process.versions as Record<string, string | undefined>)['bun'];
+  if (bunVer) {
+    return { status: 'ok', label: 'runtime version', detail: `Bun v${bunVer} (native bun:sqlite)` };
+  }
+  const [majorStr, minorStr] = process.versions.node.split('.');
   const major = Number(majorStr);
-  if (major >= 20) {
-    return { status: 'ok', label: 'node version', detail: `v${process.versions.node} (≥ 20)` };
+  const minor = Number(minorStr ?? 0);
+  if (major > 22 || (major === 22 && minor >= 5)) {
+    return { status: 'ok', label: 'runtime version', detail: `Node v${process.versions.node} (≥ 22.5, node:sqlite)` };
   }
   return {
     status: 'fail',
-    label: 'node version',
-    detail: `v${process.versions.node} (need ≥ 20)`,
-    fix: 'Upgrade Node.js (nvm install 22).',
+    label: 'runtime version',
+    detail: `Node v${process.versions.node} (need Bun ≥ 1.2 or Node ≥ 22.5 for node:sqlite)`,
+    fix: 'Install Bun (`curl -fsSL https://bun.sh/install | bash`) or upgrade Node.js ≥ 22.5.',
   };
 }
 
@@ -264,29 +270,62 @@ async function checkEmbeddingProvider(): Promise<CheckResult> {
   }
 }
 
-function checkMemoryHealth(dataDir: string): CheckResult {
-  // Quick health hint: if the main DB exists and is large, suggest periodic maintenance.
-  // We don't actually open the DB here (doctor stays read-only safe), just sanity-check size.
-  const mainDb = path.join(dataDir, 'engram.db');
+function checkMemoryHealth(dataDir: string, namespace: string, dbFilename: string): CheckResult {
+  const mainDb = path.join(dataDir, dbFilename);
   if (!fs.existsSync(mainDb)) {
     return { status: 'ok', label: 'memory health', detail: 'no DB yet (will initialize on first use)' };
   }
+
+  // periphery-17 + storage-11: open read-only to verify SQLite integrity & event checksum chain
+  let db: ReturnType<typeof openDatabase> | null = null;
+  try {
+    db = openDatabase(mainDb, { readonly: true });
+    db.pragma('busy_timeout = 2000');
+    const qc = db.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined;
+    if (qc?.quick_check !== 'ok') {
+      return {
+        status: 'fail',
+        label: 'memory health',
+        detail: `SQLite quick_check failed: ${qc?.quick_check ?? 'unknown'}`,
+        fix: 'Restore from a clean backup (`engram restore`) or run SQLite `.recover`.',
+      };
+    }
+    const evLog = new EventLog(db, namespace);
+    const chain = evLog.verifyIntegrity();
+    if (!chain.valid) {
+      return {
+        status: 'warn',
+        label: 'memory health',
+        detail: `event checksum chain mismatch at event #${chain.brokenAt} (namespace=${namespace})`,
+        fix: 'Inspect recent imports/edits or verify backups.',
+      };
+    }
+  } catch (err) {
+    return {
+      status: 'fail',
+      label: 'memory health',
+      detail: `failed to open DB read-only: ${(err as Error).message.slice(0, 120)}`,
+    };
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+
   const stat = fs.statSync(mainDb);
   const sizeMb = stat.size / (1024 * 1024);
   if (sizeMb < 5) {
-    return { status: 'ok', label: 'memory health', detail: `${sizeMb.toFixed(1)} MB — small, no action needed` };
+    return { status: 'ok', label: 'memory health', detail: `${sizeMb.toFixed(1)} MB — quick_check & event chain ok` };
   }
   if (sizeMb < 50) {
     return {
       status: 'ok',
       label: 'memory health',
-      detail: `${sizeMb.toFixed(1)} MB — periodic \`engram maintenance\` keeps low-confidence/old nodes pruned`,
+      detail: `${sizeMb.toFixed(1)} MB — quick_check & event chain ok (periodic \`engram maintenance\` recommended)`,
     };
   }
   return {
     status: 'warn',
     label: 'memory health',
-    detail: `${sizeMb.toFixed(1)} MB — consider \`engram maintenance\` to decay/archive stale nodes`,
+    detail: `${sizeMb.toFixed(1)} MB — quick_check ok; consider \`engram maintenance\` to prune stale nodes`,
     fix: 'Run: engram maintenance --dry-run  (preview before applying)',
   };
 }
@@ -620,7 +659,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
     results.push(await checkMcpClientRegistration(client));
   }
   results.push(checkAgentInstructions());
-  results.push(checkMemoryHealth(config.dataDir));
+  results.push(checkMemoryHealth(config.dataDir, config.namespace, config.dbFilename));
 
   if (options.remote) {
     results.push(...await checkRemoteAuth(config.dataDir));
@@ -641,7 +680,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
     const fixed = await attemptAutoFix();
     console.log('');
     if (fixed) {
-      console.log(chalk.green('  ✓ Native modules rebuilt successfully.'));
+      console.log(chalk.green('  ✓ SQLite driver and extension verified.'));
       console.log(chalk.dim('  Run `engram doctor` again (without --fix) to see the green check.'));
       console.log('');
       process.exitCode = 0;

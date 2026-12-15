@@ -1,7 +1,7 @@
-# Engram — Project Status Report (`v2.0.1`)
+# Engram — Project Status Report (`v2.1.0`)
 
 **Date:** 2026-12-15
-**Version:** `@kooroot/engram@2.0.1`
+**Version:** `@kooroot/engram@2.1.0`
 **Repo:** https://github.com/kooroot/Engram
 
 ---
@@ -39,24 +39,24 @@ Engram v2 upgrades the battle-tested v0.5.4 local 3-tier knowledge graph engine 
                                           ┌───────────────────▼───────────────────┐
                                           │ bun:sqlite (primary) / node:sqlite    │
                                           │ WAL + FTS5 (012) + sqlite-vec         │
-                                          │ Migrations 001..014 (zero-downtime)   │
+                                          │ Migrations 001..017 (zero-downtime)   │
                                           └───────────────────────────────────────┘
 ```
 
 ---
 
-## Codebase Inventory (`v2.0.1`)
+## Codebase Inventory (`v2.1.0`)
 
 | Dimension | Value |
 | :--- | :--- |
-| TypeScript source files (`src/`) | **77** (~17,200 LOC) |
-| SQL migrations (`src/db/migrations/`) | **15** (`001`–`015`) |
-| Test files (`tests/`) | **23** (**269 passing tests**, 0 failures on both Bun and Node) |
+| TypeScript source files (`src/`) | **77** |
+| SQL migrations (`src/db/migrations/`) | **17** (`001`–`017`, atomic `BEGIN IMMEDIATE` execution) |
+| Test files (`tests/`) | **26** (all passing on both `bun test` / `bun:sqlite` and `vitest` / `node:sqlite`, plus full `src/` + `tests/` strict `tsc`) |
 | MCP tools | **10** (7 upgraded core tools + `engram_context_brief`, `engram_handoff_pack`, `engram_pin_rule`) |
-| REST endpoints | **22** (14 read/ops + 8 v2 write/handoff/brief/pin-rule/usage + OAuth 2.1 + `/mcp`) |
-| Runtime SQLite driver | Native `bun:sqlite` (with automatic macOS custom libsqlite3 detection for `sqlite-vec`) + `node:sqlite` fallback; `better-sqlite3` removed |
+| REST endpoints | **23+** (scoped read/export/import + write/handoff/brief/pin-rule/usage + OAuth 2.1 `/authorize`, `/token`, `/revoke`, `/register` + `/mcp`) |
+| Runtime SQLite driver | Native `bun:sqlite` (with automatic macOS custom libsqlite3 detection for `sqlite-vec` and WeakRef statement finalization on close) + `node:sqlite` fallback; `better-sqlite3` removed |
 | Service & Policy framework | **Effect v4** (`effect@4.2.1` `Context.Service`, `Schema.TaggedError`, `Layer`) |
-| Package exports | Standalone CLI (`engram`) + monorepo library exports (`.`, `./effect`, `./policy`, `./auth`, `./api`, `./mcp`, `./db`) |
+| CI & Package exports | GitHub Actions CI (`typecheck`, `build`, Bun + Node tests) + standalone CLI (`engram`) + library exports (`.`, `./effect`, `./policy`, `./auth`, `./api`, `./mcp`, `./db`) |
 
 ---
 
@@ -92,6 +92,6 @@ Engram v2 upgrades the battle-tested v0.5.4 local 3-tier knowledge graph engine 
 ## Operational & Safety Invariants
 
 1. **No automatic `VACUUM`:** `nodes_fts` is rowid-keyed to `nodes.rowid` (`012_conditional_fts_triggers.sql`). Never run `VACUUM` without rebuilding `nodes_fts` in the same transaction.
-2. **Concurrent write safety:** `StateTree.mutate()`, `StateTree.link()`, `StateTree.mergeNodes()`, and `EventLog.append()` all acquire write locks upfront via `BEGIN IMMEDIATE` + `busy_timeout = 5000` (with nested `SAVEPOINT` support on both `bun:sqlite` and `node:sqlite`).
-3. **Rule & Preference preservation:** `runMaintenance()` explicitly skips `type IN ('rule', 'preference')` during confidence decay, low-confidence archival, and orphan archival.
-4. **Scope & Session security:** Bound `tokens.yaml` / OAuth 2.1 tokens cannot have `agent_id` spoofed via HTTP headers; stateful `/mcp` sessions validate `ownerAgentId === caller.agentId` AND flow per-request `CallerContext` (`X-Engram-Task-Id`) via `AsyncLocalStorage`; `engram_context_brief`, `/api/brief`, and `EngramService.contextBrief` fail closed (`SCOPE_DENIED`) when zero scopes are authorized; OAuth tokens (`015_oauth_tokens.sql`) persist as SHA-256 digests with single-use rotating `refresh_token`; interactive `/authorize` fails closed (`503`) on public URLs without `ENGRAM_OAUTH_APPROVAL_SECRET`; `POST /register` restricts `redirect_uris` to `https://` or loopback HTTP and enforces `maxDynamicClients` & `maxPendingAuth` caps.
+2. **Concurrent write & migration safety:** `initMainDb()`/`initVecDb()` set `busy_timeout = 10000` before `journal_mode = WAL` and run pending migrations atomically inside `BEGIN IMMEDIATE` (with `SQLITE_BUSY` retry); `StateTree.mutate()`, `StateTree.link()`, `StateTree.mergeNodes()`, `VectorStore.store()`, and `EventLog.append()` all use `BEGIN IMMEDIATE`.
+3. **Rule & Preference preservation:** `runMaintenance()` explicitly skips `type IN ('rule', 'preference')` during confidence decay, low-confidence archival, and orphan archival, and computes excess-day decay past `archiveInactiveDays` (no 90-day cliff).
+4. **Scope, Transport & OAuth security:** Every REST GET/export/import/write endpoint and MCP tool enforces `PolicyHook`; `tokens.yaml` load errors, empty `ENGRAM_API_TOKEN`, and unauthenticated non-loopback binds fail closed; CORS defaults to disabled with `Origin` + `Host` DNS-rebinding guards; per-agent MCP session caps prevent cross-agent eviction DoS; OAuth tokens (`015` & `016`) persist as SHA-256 digests with refresh family reuse revocation, live client scope re-derivation, `/revoke`, and SQLite-persisted DCR clients; idempotency keys (`017`) are namespace-scoped with SHA-256 request payload verification.

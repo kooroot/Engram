@@ -1,58 +1,58 @@
 <p align="center">
-  <h1 align="center">Engram</h1>
+  <h1 align="center">Engram v2</h1>
   <p align="center">
-    <strong>AI-native persistent memory for agents — knowledge graph, not files, not RAG.</strong>
+    <strong>AI-native persistent multi-agent memory hub — knowledge graph, Remote Streamable HTTP MCP, Effect v4, zero-compile SQLite.</strong>
   </p>
   <p align="center">
     <a href="#quick-start">Quick Start</a> &middot;
-    <a href="#three-interfaces-one-memory">Interfaces</a> &middot;
+    <a href="#interfaces">Interfaces</a> &middot;
+    <a href="#remote-mcp--oauth-21">Remote MCP</a> &middot;
     <a href="#architecture">Architecture</a> &middot;
     <a href="#configuration">Configuration</a> &middot;
-    <a href="#production-deployment">Production</a>
+    <a href="#security-model">Security</a>
   </p>
 </p>
 
 ---
 
-Engram is an **MCP server** that gives AI agents a structured, persistent memory as a **knowledge graph**. Instead of stuffing context into markdown files or re-embedding every conversation, Engram separates immutable history from mutable state — so an agent can update a single fact in O(1), not rewrite an entire document.
+Engram is a **local + remote MCP memory hub** that gives AI agents (Claude Code, Codex CLI, Gemini CLI, OpenAI Dots, Claude Duet, Manus, custom orchestrators) a structured, persistent memory backed by a **State-Transition Knowledge Graph**. Instead of stuffing context into markdown files or re-embedding every conversation, Engram separates immutable history from mutable state — so an agent updates a single fact in O(1) while preserving full cryptographic audit history and per-agent attribution.
 
 ```
 Agent learns "Alice got promoted"
   → mutate_state({ op: "update", node_id: "alice", set: { role: "lead" } })
-  → One row updated. Old value preserved in history. Event log chained.
+  → One row updated (BEGIN IMMEDIATE). Old value preserved in node_history. Event log chained.
 
-Agent needs context about Alice
-  → get_context({ entities: ["Alice"], max_tokens: 2000 })
-  → Alice [person] (conf: 0.95)
-     Lead engineer on platform team
-     → works_on: Engram
-     → knows: Bob
-     ← manages: Charlie
+Agent needs context about Alice across global + project scopes
+  → engram_context_brief({ project: "hub", task_id: "task-42" })
+  → Pinned Global Rules → Latest Task Handoff → Active Project Decisions & Graph Neighbors
 ```
 
-## Why Engram?
+## Why Engram v2?
 
-| Problem | Traditional Approach | Engram |
-|---------|---------------------|--------|
-| Update a fact | Rewrite / summarize entire doc | `UPDATE nodes SET … WHERE id = ?` |
-| Recall an entity | Embed + search + pray | Direct O(1) graph lookup |
-| Track relationships | Implicit in prose | Explicit SPO triplets with confidence |
-| Audit trail | Overwritten and lost | Immutable event log with SHA-256 chain |
-| Multi-user / multi-project | Shared pile | First-class namespaces |
-| Token cost | Dump everything into context | Budget-controlled, relevance-ranked injection |
-| Keyword search at 10K+ nodes | Falls apart | FTS5, sub-1 ms |
+| Problem | Traditional Approach | Engram v2 |
+|---------|---------------------|-----------|
+| Update a fact | Rewrite / summarize entire doc | `UPDATE nodes SET … WHERE id = ?` (atomic `BEGIN IMMEDIATE`) |
+| Recall an entity | Embed + search + pray | Direct O(1) graph lookup + batched BFS + FTS5 + `sqlite-vec` |
+| Multi-agent memory | Isolated per-tool siloes | Shared `global` + `project:*` + `team:*` scopes with `CallerContext` attribution |
+| Cloud connectors | Local stdio only | Streamable HTTP `/mcp` + OAuth 2.1 (PKCE `S256`, rotating refresh, `/revoke`) + `tokens.yaml` |
+| Native SQLite builds | `better-sqlite3` ABI breakage | Zero-native-compile `bun:sqlite` (primary) + Node `>= 22.5` `node:sqlite` fallback |
+| Agent handoffs | Lost between sessions | Structured `engram_handoff_pack` + idempotent retries (`idempotency_key`) |
+| Audit trail | Overwritten and lost | Per-namespace SHA-256 hash-chained `events` + versioned `node_history` |
 
 ## Quick Start
 
 ### Install (recommended)
 
+Requires **Bun `>= 1.2`** (recommended) or **Node.js `>= 22.5`** (built-in `node:sqlite`).
+
 ```bash
-bun install -g @kooroot/engram     # or: npm i -g / pnpm add -g / yarn global add
-engram onboard                      # interactive wizard: data dir, namespace, embedding, MCP install
-engram doctor                       # verify the setup
+bun install -g @kooroot/engram     # or: npm i -g @kooroot/engram
+engram onboard                      # interactive wizard: data dir, namespace, embedding, MCP & hooks
+engram doctor                       # verify runtime, SQLite integrity, embeddings, MCP registrations
+engram doctor --remote              # also verify Remote MCP, tokens.yaml, OAuth 2.1, and /mcp gate
 ```
 
-`engram onboard` detects every installed MCP-capable CLI (`claude`, `codex`, `gemini`), shows a multiselect of where to register Engram, and runs each tool's `mcp add` for you. Same memory, every assistant.
+`engram onboard` detects installed AI CLIs (`claude`, `codex`, `gemini`), registers Engram as a stdio MCP server, and optionally installs lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `SessionEnd` autosave).
 
 ### From source (development)
 
@@ -67,358 +67,148 @@ engram onboard
 
 ### One memory, every AI CLI
 
-Engram registers as a stdio MCP server for any tool that speaks MCP. `engram onboard` does this automatically; the manual equivalents per tool:
-
-| Tool | Manual registration command |
-|------|-----------------------------|
+| Tool | Manual stdio MCP registration |
+|------|-------------------------------|
 | **Claude Code** | `claude mcp add engram --scope user --env ENGRAM_DATA_DIR=$HOME/.engram -- engram mcp` |
 | **Codex CLI** | `codex mcp add engram --env ENGRAM_DATA_DIR=$HOME/.engram -- engram mcp` |
 | **Gemini CLI** | `gemini mcp add -s user -e ENGRAM_DATA_DIR=$HOME/.engram engram engram mcp` |
-| **Claude Desktop** | Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (see below) |
-| **Cursor / any MCP client** | Point `command` at the `engram` binary with arg `mcp` |
+| **Claude Desktop** | Point `mcpServers.engram` to `command: "engram"`, `args: ["mcp"]` |
+| **Cloud MCP Clients** | Connect over HTTPS to `/mcp` with OAuth 2.1 or `tokens.yaml` Bearer auth ([docs/REMOTE_MCP.md](docs/REMOTE_MCP.md)) |
 
-**Claude Desktop config:**
+## Interfaces
 
-```json
-{
-  "mcpServers": {
-    "engram": {
-      "command": "engram",
-      "args": ["mcp"],
-      "env": { "ENGRAM_DATA_DIR": "/path/to/data" }
-    }
-  }
-}
-```
-
-After registration verify with `engram doctor` — it shows the registration status of every detected client side-by-side.
-
-## Three Interfaces, One Memory
-
-Engram exposes the same underlying knowledge graph through three access modes:
+Engram exposes the same knowledge graph through four interfaces:
 
 | Mode | Who uses it | How |
 |------|-------------|-----|
-| **MCP Server** | AI agents (Claude, Cursor, custom) | `engram mcp` (or auto-detected piped stdin) |
-| **CLI** | Humans in a terminal | `engram status`, `engram search …` |
-| **REST API** | Web dashboards, external apps, SaaS | `engram serve --port 3333` |
+| **Local MCP (stdio)** | Claude Code, Codex, Gemini, Cursor | `engram mcp` (or auto-detected piped stdin) |
+| **Remote MCP (HTTP)** | Cloud connectors & multi-agent hubs | `POST/GET/DELETE /mcp` via `engram serve` |
+| **CLI + TUI** | Humans & scripts | `engram status`, `engram search`, `engram usage`, `engram backup/restore` |
+| **REST API & Library** | Dashboards, orchestrators, Effect v4 apps | `/api/*` + package subpath exports (`.`, `./effect`, `./policy`, `./auth`, `./api`, `./mcp`, `./db`) |
 
-All three share the same `src/service.ts` layer, so behavior is consistent.
+### MCP Tools (10)
 
-### CLI
+| Tool | Purpose |
+|------|---------|
+| `engram_context_brief` | One-shot session brief: pinned global rules + latest task handoff + active project decisions |
+| `engram_handoff_pack` | Read/write structured cross-agent task handoff packets (`artifacts`, `open_issues`, `to_role`) |
+| `engram_pin_rule` | Pin a durable `rule` invariant (immune to confidence decay & archival, ranked first in context) |
+| `get_context` | Primary read path — multi-scope graph + semantic hybrid, token-budgeted |
+| `mutate_state` | Create / update / delete nodes (atomic `BEGIN IMMEDIATE`, idempotent, attributed) |
+| `link_entities` | Create / update / delete SPO edges (auto-upsert on triplet) |
+| `query_engram` | Lookup by id/name/type, or batched BFS graph traversal (depth ≤ 5) |
+| `search_memory` | Namespace-scoped semantic vector search (`sqlite-vec`) |
+| `log_event` | Append to immutable SHA-256 hash-chained event log |
+| `merge_nodes` | Unify same-type active duplicates (re-points edges, archives source, cleans vectors) |
+
+### CLI Highlights
 
 ```bash
-engram status                              # namespace stats + semantic flag
-engram nodes --type person                 # list nodes filtered by type
-engram node "Alice"                        # full detail (props, edges, version)
-engram edges "Engram"                      # relationships in both directions
-engram search "platform engineer"          # FTS5-backed keyword search
-engram events --limit 10                   # recent events from the log
-engram history "Alice"                     # version-by-version timeline
-engram context "Engram roadmap" \
-  --strategy hybrid --max-tokens 2000      # same injection an agent would get
-engram maintenance --dry-run               # decay / archive / orphan preview
-engram maintenance --compact-history \
-  --dry-run                                # preview node_history pruning
+engram status                              # namespace stats + semantic status
+engram usage                               # interactive TUI dashboard (--plain for static output)
+engram nodes --type decision               # list nodes filtered by type
+engram node "Alice"                        # full detail (props, edges, version, attribution)
+engram search "sqlite-vec"                 # FTS5-backed keyword search
+engram context "Engram roadmap" --strategy hybrid --max-tokens 2000
+engram maintenance --dry-run               # accurate preview of decay / archive / orphan counts
+engram maintenance --dedup --compact-history
 
-# Multi-tenant
-engram --namespace work status
-engram --namespace personal nodes --type note
-engram namespaces                          # list all tenants in the DB
+# Backups & restore (VACUUM INTO snapshots + live-process guard)
+engram backup --label before-upgrade
+engram restore --latest
 
-# Dedupe
-engram merge Alice-v1 Alice-v2             # re-points edges + archives source
+# Export / import (preserves v2 attribution, edges, FTS5, and event hash chain)
+engram --namespace project:hub export > hub.json
+engram import hub.json --target project:hub --strategy merge
 
-# Backup / restore
-engram --namespace work export > work.json
-engram import work.json --target backup --strategy reassign
-
-# Start the REST server
+# Remote Streamable HTTP MCP + OAuth 2.1 + REST server
 engram serve --port 3333 --host 127.0.0.1
 ```
 
 ### REST API
 
-All endpoints accept `?namespace=xyz` query param or `X-Engram-Namespace` header for per-request tenant routing.
+All namespace-scoped routes honor `?namespace=xyz` or `X-Engram-Namespace` and enforce `PolicyHook` read/write scopes (`403 SCOPE_DENIED` on violation):
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/api/health` | Liveness probe (always public) |
-| `GET` | `/api/metrics` | Prometheus text format |
-| `GET` | `/api/status` | Graph stats for current namespace |
-| `GET` | `/api/namespaces` | List all namespaces in DB |
-| `GET` | `/api/nodes?type=&limit=` | List nodes (optionally filtered by type) |
-| `GET` | `/api/nodes/:id` | Node detail + in/out edges |
-| `GET` | `/api/edges/:nodeId` | Edges for a specific node |
-| `GET` | `/api/search?q=…` | FTS5 keyword search |
-| `GET` | `/api/events?limit=&type=` | Recent events |
-| `GET` | `/api/history/:nodeId` | Version history of a node |
-| `POST` | `/api/context` | Build injection context for a topic/entities |
-| `POST` | `/api/merge` | `{ source, target }` — merge duplicates |
-| `GET` | `/api/export?archived=&events=&history=` | Full namespace dump |
-| `POST` | `/api/import` | `{ bundle, strategy, targetNamespace }` |
+| `GET` | `/api/health` | Public liveness probe (`version`, `mcp`, `auth`) |
+| `GET` | `/api/metrics` | Prometheus text metrics |
+| `ALL` | `/mcp` | Remote Streamable HTTP MCP (stateful sessions + stateless fallback) |
+| `GET` | `/api/status`, `/api/namespaces`, `/api/usage` | Scoped stats, visible namespaces, per-agent token usage |
+| `GET` | `/api/nodes`, `/api/nodes/:id`, `/api/edges/:nodeId`, `/api/search`, `/api/events`, `/api/history/:nodeId` | Scoped read/query endpoints |
+| `POST` | `/api/context`, `/api/brief` | Multi-scope context & one-shot brief |
+| `POST` | `/api/mutate`, `/api/link`, `/api/log`, `/api/pin-rule`, `/api/merge` | Write endpoints (Zod-validated, idempotency-keyed) |
+| `POST` / `GET` | `/api/handoff`, `/api/handoff/:taskId` | Cross-agent handoffs (supports `project:*` prefix wildcards) |
+| `GET` / `POST` | `/api/export`, `/api/import` | Scoped JSON bundle export & import |
 
-### MCP Tools
+## Remote MCP & OAuth 2.1
 
-| Tool | Purpose |
-|------|---------|
-| `mutate_state` | Create / update / delete nodes (batched, atomic) |
-| `link_entities` | Create / update / delete SPO edges (auto-upsert on triplet) |
-| `query_engram` | Lookup by id/name/type, or BFS graph traversal (depth ≤ 5) |
-| `get_context` | Primary read path — graph + semantic hybrid, token budgeted |
-| `search_memory` | Semantic KNN vector search (requires embedding provider) |
-| `log_event` | Append to immutable event log |
-| `merge_nodes` | Unify duplicate entities (re-points edges, archives source) |
+See [docs/REMOTE_MCP.md](docs/REMOTE_MCP.md) for full setup with Cloudflare Tunnel, Tailscale Funnel, `~/.engram/tokens.yaml`, and OAuth 2.1 endpoints:
 
-Tools validate inputs with Zod (size and count caps applied). Tool call failures return structured errors; the MCP server logs them and continues.
+- `GET /.well-known/oauth-protected-resource` (RFC 9728)
+- `GET /.well-known/oauth-authorization-server` (RFC 8414)
+- `GET/POST /authorize` (PKCE `S256` mandatory; **Fail-Closed `503`** without `ENGRAM_OAUTH_APPROVAL_SECRET` on public URLs, non-loopback binds, or DCR servers)
+- `POST /token` (`authorization_code`, single-use rotating `refresh_token` with family reuse revocation, `client_credentials`)
+- `POST /revoke` (RFC 7009 token/family revocation)
+- `POST /register` (RFC 7591 Dynamic Client Registration — opt-in, strict `https://`/loopback URI validation, SQLite-persisted with TTL and client caps)
 
 ## Architecture
 
 ```
-                         ┌────────────────────────┐
-                         │      Access Modes      │
-                         │ MCP / CLI / REST API   │
-                         └───────────┬────────────┘
-                                     │
-                         ┌───────────▼────────────┐
-                         │     Service Layer      │
-                         │  (src/service.ts)      │
-                         └───────────┬────────────┘
-                                     │
-          ┌──────────────────────────┼──────────────────────────┐
-          │                          │                          │
-   ┌──────▼───────┐          ┌───────▼────────┐         ┌───────▼────────┐
-   │   Engine     │          │   DB Layer     │         │  Embeddings    │
-   │              │          │                │         │                │
-   │ BFS graph    │          │ EventLog       │         │ OpenAI API     │
-   │ Context bld  │          │ StateTree      │         │ Local (hash)   │
-   │ LRU cache    │          │ VectorStore    │         │ Auto-embed on  │
-   │ Maintenance  │          │ (namespaced)   │         │  mutation      │
-   │ Conflict res │          │                │         │                │
-   └──────┬───────┘          └───────┬────────┘         └────────────────┘
-          │                          │
-          │                  ┌───────▼────────────────────────────┐
-          │                  │         SQLite (WAL mode)          │
-          │                  ├────────────────────┬───────────────┤
-          │                  │   engram.db        │ engram-vec.db │
-          │                  │                    │               │
-          │                  │ events             │ embeddings    │
-          │                  │ nodes              │ vec_embeddings│
-          │                  │ edges              │  (sqlite-vec) │
-          │                  │ node_history       │               │
-          │                  │ nodes_fts (FTS5)   │               │
-          │                  │ _migrations        │               │
-          └──────────────────┴────────────────────┴───────────────┘
+Local Agents (stdio) ──▶ MCP Server (10 tools + pluggable ToolModule[])
+Cloud Agents (HTTPS) ──▶ Hono Edge (/mcp + OAuth 2.1 + REST /api/*)
+                             │  CallerContext (tokens.yaml / OAuth / AsyncLocalStorage)
+                             ▼
+                        PolicyHook (Effect v4 Context.Service — ScopeOnlyPolicyLive)
+                             │
+                             ▼
+                        EngramService (Multi-Scope + Brief + Handoffs + Idempotency)
+                             │
+                             ▼
+                        DbAdapter (bun:sqlite primary / node:sqlite fallback)
+                        ├── engram.db      (events, nodes, edges, node_history, nodes_fts,
+                        │                   task_handoffs, idempotency_keys, usage_log,
+                        │                   oauth_tokens, oauth_dynamic_clients)
+                        └── engram-vec.db  (embeddings + sqlite-vec vec_embeddings)
 ```
-
-### Three-Tier Memory
-
-| Tier | Role | Analogy | Storage |
-|------|------|---------|---------|
-| **Event Log** | What happened | Subconscious | Append-only, SHA-256 checksum chain per namespace |
-| **Cognitive State** | What is true now | Conscious | Nodes + edges (SPO triplets), FTS5-indexed |
-| **Vector Store** | What feels related | Intuition | sqlite-vec KNN over auto-generated embeddings |
-
-### Design Principles
-
-1. **No O(N) Rewrites** — Updating one fact = one row update
-2. **O(1) State Lookups** — Direct index/graph lookup, not search-and-hope
-3. **Explicit State Transitions** — Agents emit atomic tool calls, not prose
-4. **Token Efficiency** — Pre-computed summaries + budget-controlled injection
-5. **Immutable History** — Full audit trail with cryptographic integrity
-6. **Tenant Isolation** — Namespaces separate nodes, edges, events, history, embeddings, and event chains
 
 ## Configuration
 
-All settings come from env vars (or `.env`, if you source one — see `.env.example`).
-
-### Storage
+Settings resolve in order: explicit overrides > environment variables > `<dataDir>/engram.env` or `~/.engram/engram.env` (`ENGRAM_NO_ENV_FILE=1` disables file loading) > defaults. See `.env.example` for the full reference.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ENGRAM_DATA_DIR` | `./data` | Directory for database files |
-| `ENGRAM_DB_FILENAME` | `engram.db` | Main DB filename |
-| `ENGRAM_VEC_DB_FILENAME` | `engram-vec.db` | Vector DB filename |
+| `ENGRAM_DATA_DIR` | `~/.engram` *(or `./data` if `./data/engram.db` exists)* | Directory for SQLite databases (`0700` dir, `0600` DB files) |
+| `ENGRAM_NAMESPACE` | `default` | Default namespace (`default`, `global`, `project:foo`, `team:bar`) |
+| `ENGRAM_EMBEDDING_PROVIDER` | `none` | `none`, `openai`, `ollama` (default 768-dim), `local`, or `shell` (`none` never sends data to OpenAI even if `OPENAI_API_KEY` is exported) |
+| `ENGRAM_TOKENS_FILE` | `~/.engram/tokens.yaml` | Per-agent Bearer tokens & OAuth clients (fails closed on parse error) |
+| `ENGRAM_API_TOKEN` | — | Legacy wildcard Bearer token(s), comma-separated |
+| `ENGRAM_PUBLIC_URL` | — | Public HTTPS origin for OAuth 2.1 metadata & Host allowlist |
+| `ENGRAM_OAUTH_APPROVAL_SECRET` | — | Operator secret required on interactive `/authorize` |
+| `ENGRAM_OAUTH_DYNAMIC_REGISTRATION` | `0` | Set `1` to enable RFC 7591 `POST /register` |
+| `ENGRAM_CORS_ORIGIN` | *(none)* | Explicit comma-separated allowed browser origins (never `*` by default) |
+| `ENGRAM_ALLOWED_HOSTS` | *(loopback + publicUrl)* | Additional allowed `Host` headers (DNS rebinding protection) |
+| `ENGRAM_TRUST_PROXY` | `0` | Set `1` to honor `X-Forwarded-For` / `X-Forwarded-Host` behind a trusted proxy |
+| `ENGRAM_ALLOW_UNAUTHENTICATED` | `0` | Explicit opt-in required to bind a non-loopback host (`0.0.0.0`) without auth |
+| `ENGRAM_RATE_BURST` / `ENGRAM_RATE_PER_SEC` | `60` / `10` | Per-client token-bucket rate limit (`ENGRAM_RATE_LIMIT=off` to disable) |
 
-### Multi-Tenancy
+## Security Model
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ENGRAM_NAMESPACE` | `default` | Namespace used when no override is provided |
-| `ENGRAM_NAMESPACE_ALLOWLIST` | — | Comma-separated list; if set, rejects per-request namespaces not in the list |
-| `ENGRAM_CORE_CACHE_SIZE` | `32` | Max concurrent namespace cores held in memory (LRU) |
-
-### Embedding / Semantic Search
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ENGRAM_EMBEDDING_PROVIDER` | `none` | `openai`, `local`, or `none` |
-| `OPENAI_API_KEY` | — | Setting this auto-enables OpenAI embeddings |
-| `OPENAI_BASE_URL` | — | Custom OpenAI-compatible endpoint |
-
-### REST API Security / Limits
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ENGRAM_API_TOKEN` | — | Bearer token(s) for REST API (comma-separated). Unset = auth off |
-| `ENGRAM_TRUST_PROXY` | — | Set to `1` to honor `X-Forwarded-For` (only behind a trusted proxy) |
-| `ENGRAM_RATE_BURST` | `60` | Token-bucket burst capacity |
-| `ENGRAM_RATE_PER_SEC` | `10` | Sustained refill rate |
-| `ENGRAM_RATE_LIMIT` | — | Set to `off` to disable rate limiting |
-| `ENGRAM_CORS_ORIGIN` | `*` | CORS origin for REST |
-| `ENGRAM_CONTEXT_MAX_BYTES` | `64000` | `POST /api/context` body limit |
-| `ENGRAM_IMPORT_MAX_BYTES` | `16777216` | `POST /api/import` body limit |
-
-### Observability
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `ENGRAM_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
-| `ENGRAM_LOG_FORMAT` | `json` | `json` or `pretty` |
-| `ENGRAM_METRIC_NAMESPACES` | — | Comma-separated allowlist for `namespace=` metric labels; unknown values collapse to `_other` |
-
-## Production Deployment
-
-```bash
-# /etc/engram.env
-ENGRAM_DATA_DIR=/var/lib/engram
-ENGRAM_API_TOKEN=$(openssl rand -hex 32)
-ENGRAM_NAMESPACE_ALLOWLIST=default,acme-prod,acme-staging
-ENGRAM_METRIC_NAMESPACES=default,acme-prod,acme-staging
-ENGRAM_RATE_BURST=120
-ENGRAM_RATE_PER_SEC=30
-ENGRAM_TRUST_PROXY=1          # only if behind a real reverse proxy
-ENGRAM_CORS_ORIGIN=https://app.example.com
-ENGRAM_LOG_FORMAT=json
-ENGRAM_EMBEDDING_PROVIDER=openai
-OPENAI_API_KEY=sk-...
-
-engram serve --port 3333 --host 0.0.0.0
-```
-
-### Observability endpoints
-
-- `GET /api/health` — always-public liveness probe (exempt from auth & rate-limit)
-- `GET /api/metrics` — Prometheus text format, includes:
-  - `engram_mutations_total{namespace, kind}`
-  - `engram_context_requests_total{namespace, strategy}`
-  - `engram_cache_hits_total / engram_cache_misses_total{kind}`
-  - `engram_embeddings_total / engram_embedding_failures_total{namespace}`
-  - `engram_api_requests_total{method, path, status}`
-  - `engram_api_errors_total`
-  - `engram_auth_failures_total{reason}`
-  - `engram_mutation_duration_seconds` / `engram_context_duration_seconds` histograms
-
-Every response sets `X-Request-ID` so structured logs can be correlated.
-
-### Security model
-
-- **Auth**: Bearer token via `Authorization: Bearer <token>`. Multiple tokens (comma-separated) supported for rotation. Comparison is `crypto.timingSafeEqual`. `/api/health` is exempt; everything else requires a valid token when `ENGRAM_API_TOKEN` is set.
-- **Rate limiting**: Token bucket per client. Client identity = token fingerprint (SHA-256 truncated) if authed, else socket remote address. Only honors `X-Forwarded-For` when `ENGRAM_TRUST_PROXY=1`.
-- **Namespace isolation**: Node IDs, edge triplets, event chains, history, embeddings — all per-namespace. Imports refuse to clobber nodes in another namespace. `link_entities` rejects cross-namespace source/target refs.
-- **Input caps**: Zod schemas cap operation counts, property counts, string lengths, array sizes. Body limits per endpoint.
+- **Fail-Closed by Default:** Malformed `tokens.yaml`, empty `ENGRAM_API_TOKEN`, non-loopback binds without auth, unauthorized `engram_context_brief` scopes, and unprotected `/authorize` endpoints refuse to operate rather than falling open.
+- **Per-Agent Scope Isolation:** Every MCP tool and REST read/write/export/import endpoint enforces `PolicyHook` against the caller's `readScopes` / `writeScopes` (re-derived live from config on OAuth lookups).
+- **Browser & Network Hardening:** No wildcard CORS by default; cross-origin `Origin` headers and unexpected `Host` headers (DNS rebinding) return `403`; per-endpoint `bodyLimit` and Zod bounds prevent payload DoS; per-agent MCP session caps prevent cross-agent session eviction.
+- **Persistent OAuth 2.1 Hardening:** Tokens are stored only as SHA-256 hex digests; refresh token replay immediately revokes the entire token family; absolute session lifetime (90d) bounds rotation chains.
+- **Local Privacy:** Data directories (`0700`) and SQLite/backup/env files (`0600`) are owner-only on POSIX; `ENGRAM_EMBEDDING_PROVIDER=none` strictly prevents outbound OpenAI calls.
 
 ## Development
 
 ```bash
-bun install                    # Install dependencies
-bun run dev                    # Start dev MCP server via tsx
-bun run build                  # Compile TypeScript + copy migrations
-bun run test                   # Run all tests (79 currently)
-bun run test:watch             # Watch mode
-bun run typecheck              # Type check only
-```
-
-### Project Structure
-
-```
-src/
-  config/                      Zod-validated config, env precedence
-  db/                          SQLite layer (namespace-scoped)
-    migrations/                SQL schema migrations (tracked)
-    event-log.ts               Immutable log with per-namespace SHA-256 chain
-    state-tree.ts              Node/edge CRUD, history, FTS5, merge
-    vector-store.ts            sqlite-vec KNN
-  engine/                      Pure algorithms
-    graph-traversal.ts         BFS (≤ depth 5), cycle detection
-    context-builder.ts         Token-budgeted serialization
-    cache.ts                   In-memory node + LRU context
-    maintenance.ts             Decay, archive, orphan GC
-    conflict-resolver.ts       Duplicate detection
-  embeddings/                  Provider abstraction
-    openai.ts                  OpenAI embedding API
-    local.ts                   Deterministic hash (testing)
-  tools/                       7 MCP tool handlers
-  cli/                         CLI commands + colorized formatters
-  api/                         Hono REST app (auth, rate-limit, CORS)
-  service.ts                   Shared layer for CLI + REST + MCP
-  server.ts                    MCP server factory
-  metrics.ts                   Prometheus registry (zero-dep)
-  logger.ts                    Structured JSON logger
-  rate-limit.ts                Token-bucket limiter
-  port.ts                      JSON import/export
-  utils.ts                     safeJsonParse
-  index.ts                     Entry — auto-routes MCP (piped stdin) vs CLI
-tests/
-  unit/                        Per-module tests
-  integration/                 End-to-end lifecycle
-  fixtures/                    Test graph data
-scripts/
-  populate-test-data.ts        Seed data for manual E2E
-  populate-ns.ts               Multi-namespace test data
-  verify-advanced.ts           Advanced feature verification
-  bench-fts.ts                 FTS5 benchmark
-```
-
-### Running a scenario end-to-end
-
-```bash
-# 1. Seed a test graph
-ENGRAM_DATA_DIR=/tmp/engram-demo \
-  ENGRAM_EMBEDDING_PROVIDER=local \
-  bun run src/index.ts  # (or npx tsx scripts/populate-test-data.ts)
-
-# 2. Browse via CLI
-ENGRAM_DATA_DIR=/tmp/engram-demo engram status
-ENGRAM_DATA_DIR=/tmp/engram-demo engram context "AI memory" --strategy hybrid
-
-# 3. Start REST and query
-ENGRAM_DATA_DIR=/tmp/engram-demo engram serve --port 3333 &
-curl http://localhost:3333/api/status
-curl -X POST http://localhost:3333/api/context \
-  -H 'Content-Type: application/json' \
-  -d '{"topic":"AI memory","max_tokens":500}'
-
-# 4. Connect via MCP (e.g., Claude Desktop)
-#    → see Quick Start
-```
-
-## How It Works
-
-```
-User: "Alice just moved to the platform team."
-
-Agent flow:
-1. get_context({ entities: ["Alice"] })
-   → Engram returns Alice's current state + 1-hop neighbors
-
-2. mutate_state({
-     operations: [{ op: "update", node_id: "...", set: { team: "platform" } }]
-   })
-   → Atomic transaction:
-     - Snapshot old state to node_history (rowid tracked)
-     - UPDATE nodes SET ... WHERE id = ? AND namespace = ?
-     - Append mutation event (per-namespace SHA-256 chain)
-     - Link event_id back to both node and history row
-     - Invalidate cache entries for this node
-     - Fire onMutate callback → re-embed in background
-
-3. Next conversation:
-   get_context({ topic: "platform team" })
-   → FTS5 finds Alice (name + summary + properties match)
-   → Semantic search finds semantically related nodes
-   → BFS expands 1 hop from anchors
-   → Context builder serializes within token budget
+bun install                 # Install dependencies
+bun run typecheck           # Strict tsc across src/ AND tests/
+bun run build               # Compile dist/ + copy SQL migrations
+bun run test                # Run all tests on Bun (bun:sqlite)
+bun run test:node           # Run all tests on Node.js (node:sqlite via Vitest)
+bun run bench               # Run scripts/bench-perf.ts hot-path benchmarks
 ```
 
 ## License

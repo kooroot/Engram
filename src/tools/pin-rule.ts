@@ -44,6 +44,7 @@ export function registerPinRule(server: McpServer, ctx: ToolRuntimeContext): voi
           properties: input.properties,
           attribution: extractAttribution(caller, { task_id: input.task_id }),
         }),
+        { name: input.name, summary: input.summary, scope, properties: input.properties },
       );
 
       return {

@@ -165,8 +165,10 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
   }
 
   fs.renameSync(tmpMain, main);
+  try { fs.chmodSync(main, 0o600); } catch { /* best-effort */ }
   if (hasBackupVec) {
     fs.renameSync(tmpVec, vec);
+    try { fs.chmodSync(vec, 0o600); } catch { /* best-effort */ }
   }
 
   console.log(chalk.green(`✓ Restored from ${target.id}`));

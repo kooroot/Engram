@@ -52,13 +52,19 @@ export class EngineCache {
       return null;
     }
 
+    // True LRU: promote accessed entry to most-recently-used position (storage-20)
+    this.contextCache.delete(key);
+    this.contextCache.set(key, cached);
+
     metrics.cacheHits.inc({ kind: 'context' });
     return cached.result;
   }
 
   setContext(key: string, result: string, nodeIds: string[], scopes: readonly string[] = []): void {
-    // LRU eviction
-    if (this.contextCache.size >= this.config.contextCacheSize) {
+    // Refresh position if updating an existing key before checking capacity
+    if (this.contextCache.has(key)) {
+      this.contextCache.delete(key);
+    } else if (this.contextCache.size >= this.config.contextCacheSize) {
       const oldestKey = this.contextCache.keys().next().value;
       if (oldestKey) this.contextCache.delete(oldestKey);
     }

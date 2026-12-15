@@ -35,7 +35,7 @@ describe('OpenAIEmbeddingProvider', () => {
         ] }),
         { status: 200 },
       ),
-    ) as typeof fetch;
+    ) as unknown as typeof fetch;
 
     const out = await provider().embedBatch(['a', 'b']);
     expect(out).toEqual([[1, 1, 1], [2, 2, 2]]);
@@ -51,7 +51,7 @@ describe('OpenAIEmbeddingProvider', () => {
             reject(e);
           });
         }),
-    ) as typeof fetch;
+    ) as unknown as typeof fetch;
 
     await expect(
       provider({ timeoutMs: 20, maxRetries: 0 }).embedBatch(['x']),
@@ -63,7 +63,7 @@ describe('OpenAIEmbeddingProvider', () => {
     globalThis.fetch = vi.fn(async () => {
       calls++;
       return calls === 1 ? new Response('rate limited', { status: 429 }) : ok(1);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     const out = await provider({ maxRetries: 2 }).embedBatch(['hello']);
     expect(calls).toBe(2);
@@ -75,7 +75,7 @@ describe('OpenAIEmbeddingProvider', () => {
     globalThis.fetch = vi.fn(async () => {
       calls++;
       return new Response('bad request', { status: 400 });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     await expect(provider({ maxRetries: 2 }).embedBatch(['x'])).rejects.toThrow(/400/);
     expect(calls).toBe(1);
@@ -86,7 +86,7 @@ describe('OpenAIEmbeddingProvider', () => {
     globalThis.fetch = vi.fn(async () => {
       calls++;
       return new Response('server error', { status: 500 });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     await expect(provider({ maxRetries: 2 }).embedBatch(['x'])).rejects.toThrow(/500/);
     expect(calls).toBe(3);
@@ -98,7 +98,7 @@ describe('OpenAIEmbeddingProvider', () => {
       calls++;
       if (calls === 1) throw new TypeError('fetch failed');
       return ok(1);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     const out = await provider({ maxRetries: 2 }).embedBatch(['x']);
     expect(calls).toBe(2);

@@ -287,7 +287,7 @@ describe('Engram v2 — Remote Streamable HTTP MCP, OAuth 2.1 & Multi-Agent Hub'
             op: 'create',
             type: 'decision',
             name: 'Dual Transport MCP',
-            summary: 'Should not re-execute',
+            summary: 'Keep stdio for local CLI and add Streamable HTTP /mcp for cloud agents',
           }],
           task_id: 'task-v2',
           idempotency_key: 'mut-v2-001',
@@ -296,6 +296,23 @@ describe('Engram v2 — Remote Streamable HTTP MCP, OAuth 2.1 & Multi-Agent Hub'
       const m1RetryJson = JSON.parse((m1Retry.content as Array<{ text: string }>)[0]!.text);
       expect(m1RetryJson.idempotent_replay).toBe(true);
       expect(m1RetryJson.results[0].node_id).toBe(m1Json.results[0].node_id);
+
+      // Reusing the same idempotency_key with a DIFFERENT payload must be rejected
+      const m1Conflict = await duet.client.callTool({
+        name: 'mutate_state',
+        arguments: {
+          operations: [{
+            op: 'create',
+            type: 'decision',
+            name: 'Dual Transport MCP',
+            summary: 'Different payload with same key',
+          }],
+          task_id: 'task-v2',
+          idempotency_key: 'mut-v2-001',
+        },
+      });
+      expect(m1Conflict.isError).toBe(true);
+      expect((m1Conflict.content as Array<{ text: string }>)[0]!.text).toContain('IDEMPOTENCY_CONFLICT');
 
       // Coder (manus-v2) writes a handoff packet to project:agent-hub
       const hoWrite = await manus.client.callTool({

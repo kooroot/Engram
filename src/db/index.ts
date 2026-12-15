@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from '../config/index.js';
 import { openDatabase, type DbAdapter } from './driver.js';
+import { log } from '../logger.js';
 
 export type { DbAdapter, DbStatement, DbTransaction, RunResult } from './driver.js';
 export { openDatabase, getSqliteDriverInfo } from './driver.js';
@@ -22,6 +23,7 @@ export const MAIN_MIGRATIONS = [
   '014_task_handoffs.sql',
   '015_oauth_tokens.sql',
   '016_oauth_hardening.sql',
+  '017_idempotency_hardening.sql',
 ] as const;
 
 export const VEC_MIGRATIONS = [
@@ -102,6 +104,15 @@ function runMigrations(db: DbAdapter, migrationFiles: readonly string[]): void {
         (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>)
           .map(r => r.name),
       );
+      // periphery-19: warn if the DB contains migrations newer/unknown to this binary
+      const known = new Set<string>(migrationFiles);
+      const unknown = [...appliedFast].filter(n => !known.has(n));
+      if (unknown.length > 0) {
+        log.warn('db_unknown_migrations', {
+          unknown,
+          hint: 'This database has migrations from a newer Engram version; upgrade your CLI to avoid schema mismatch.',
+        });
+      }
       if (migrationFiles.every(f => appliedFast.has(f))) {
         return;
       }
@@ -168,9 +179,11 @@ function ensurePlannerStats(db: DbAdapter): void {
 export function initMainDb(config: Config): DatabaseConnection {
   const dbPath = path.join(config.dataDir, config.dbFilename);
 
-  fs.mkdirSync(config.dataDir, { recursive: true });
+  fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
 
   const db = openDatabase(dbPath);
+  // periphery-16: keep memory DB files owner-only on POSIX
+  try { fs.chmodSync(dbPath, 0o600); } catch { /* best-effort */ }
 
   // busy_timeout MUST be set before journal_mode = WAL so concurrent cold starts wait cleanly.
   db.pragma('busy_timeout = 10000');
@@ -207,9 +220,11 @@ export function initMainDb(config: Config): DatabaseConnection {
 export function initVecDb(config: Config): DatabaseConnection {
   const dbPath = path.join(config.dataDir, config.vecDbFilename);
 
-  fs.mkdirSync(config.dataDir, { recursive: true });
+  fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
 
   const db = openDatabase(dbPath);
+  // periphery-16: keep memory DB files owner-only on POSIX
+  try { fs.chmodSync(dbPath, 0o600); } catch { /* best-effort */ }
 
   db.pragma('busy_timeout = 10000');
   withBusyRetry(() => db.pragma('journal_mode = WAL'));

@@ -29,11 +29,20 @@ async function startMcpServer() {
   process.on('SIGTERM', shutdown);
 }
 
+function handleFatal(err: unknown): never {
+  const msg = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`engram error: ${msg}\n`);
+  if (process.env['DEBUG'] && err instanceof Error && err.stack) {
+    process.stderr.write(`${err.stack}\n`);
+  }
+  process.exit(1);
+}
+
 // Detect: piped stdin with no args → MCP server, otherwise CLI
 const isMcpMode = !process.stdin.isTTY && process.argv.length <= 2;
 
 if (isMcpMode) {
-  startMcpServer();
+  startMcpServer().catch(handleFatal);
 } else {
   const { registerCLICommands } = await import('./cli/index.js');
   registerCLICommands(program);
@@ -43,5 +52,5 @@ if (isMcpMode) {
     .description('Start MCP server on stdio (for MCP client configs)')
     .action(startMcpServer);
 
-  program.parse();
+  await program.parseAsync().catch(handleFatal);
 }

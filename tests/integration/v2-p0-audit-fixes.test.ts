@@ -548,7 +548,7 @@ describe('P0 Audit Fixes (Security + Data Integrity + Privacy)', () => {
     globalThis.fetch = (async () => {
       fetchCalls++;
       throw new Error('Unexpected outbound fetch to OpenAI!');
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     try {
       process.env['ENGRAM_NO_ENV_FILE'] = '1';

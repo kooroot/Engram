@@ -29,8 +29,8 @@ import {
   OAuth2Server,
 } from '../auth/oauth.js';
 import { StreamableMcpRouter } from './mcp-transport.js';
-import { normalizeOperations } from '../tools/mutate-state.js';
-import { normalizeLinkOps } from '../tools/link-entities.js';
+import { mutateOpsArraySchema, normalizeOperations } from '../tools/mutate-state.js';
+import { linkOpsArraySchema, normalizeLinkOps } from '../tools/link-entities.js';
 import { resolveAndAuthorizeBriefScopes } from '../tools/context-brief.js';
 import { IdempotencyConflictError } from '../db/idempotency.js';
 import type { ToolModule } from '../tools/index.js';
@@ -555,10 +555,20 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   oauthServer.mount(app as unknown as Hono);
 
   // ─── Remote Streamable HTTP MCP (/mcp) ─────────
-  app.all('/mcp', async (c) => {
-    const caller = c.get('caller');
-    return mcpRouter.handle(c, caller);
-  });
+  const MAX_MCP_BYTES = envInt('ENGRAM_MCP_MAX_BYTES', 2 * 1024 * 1024);
+  app.all('/mcp',
+    bodyLimit({
+      maxSize: MAX_MCP_BYTES,
+      onError: (c) => c.json(
+        { jsonrpc: '2.0', error: { code: -32000, message: 'Payload too large' }, id: null },
+        413,
+      ),
+    }),
+    async (c) => {
+      const caller = c.get('caller');
+      return mcpRouter.handle(c, caller);
+    },
+  );
 
   // ─── Metrics & Health ──────────────────────────
 
@@ -728,6 +738,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
         const raw = await c.req.json();
         body = contextBodySchema.parse(raw);
       } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         const message = err instanceof z.ZodError
           ? err.errors.map(e => e.message).join(', ')
           : 'Invalid JSON body';
@@ -758,6 +769,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       try {
         body = briefBodySchema.parse(await c.req.json());
       } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         const message = err instanceof z.ZodError
           ? err.errors.map(e => e.message).join(', ')
           : 'Invalid JSON body';
@@ -790,18 +802,24 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       let raw: Record<string, unknown>;
       try {
         raw = await c.req.json() as Record<string, unknown>;
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         return c.json({ error: 'Invalid JSON body' }, 400);
       }
 
-      const ops = normalizeOperations(raw);
-      if (ops.length === 0) {
+      const rawOps = normalizeOperations(raw);
+      if (rawOps.length === 0) {
         return c.json({ error: 'Provide `operations` array or flat single-op fields with `op`' }, 400);
       }
+      const parsedOps = mutateOpsArraySchema.safeParse(rawOps);
+      if (!parsedOps.success) {
+        return c.json({ error: parsedOps.error.errors.map(e => e.message).join(', ') }, 400);
+      }
+      const ops = parsedOps.data as unknown as typeof rawOps;
       const bodyNs = typeof raw['namespace'] === 'string' ? raw['namespace'] : undefined;
       const core = resolveCore(c, bodyNs);
       const taskId = typeof raw['task_id'] === 'string' ? raw['task_id'] : caller.taskId;
-      const idemKey = typeof raw['idempotency_key'] === 'string' ? raw['idempotency_key'] : undefined;
+      const idemKey = typeof raw['idempotency_key'] === 'string' ? raw['idempotency_key'].slice(0, 128) : undefined;
 
       await authorizeCaller(policy, caller, 'mutate_state', {
         ...raw,
@@ -823,6 +841,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
           defaultCore.cache.invalidateNamespace(core.config.namespace);
           return { ...res, namespace: core.config.namespace };
         },
+        { ops },
       );
       return c.json(replayed ? { ...result, idempotent_replay: true } : result);
     });
@@ -834,18 +853,24 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       let raw: Record<string, unknown>;
       try {
         raw = await c.req.json() as Record<string, unknown>;
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         return c.json({ error: 'Invalid JSON body' }, 400);
       }
 
-      const ops = normalizeLinkOps(raw);
-      if (ops.length === 0) {
+      const rawOps = normalizeLinkOps(raw);
+      if (rawOps.length === 0) {
         return c.json({ error: 'Provide `operations` array or flat single-op fields with `op`' }, 400);
       }
+      const parsedOps = linkOpsArraySchema.safeParse(rawOps);
+      if (!parsedOps.success) {
+        return c.json({ error: parsedOps.error.errors.map(e => e.message).join(', ') }, 400);
+      }
+      const ops = parsedOps.data as unknown as typeof rawOps;
       const bodyNs = typeof raw['namespace'] === 'string' ? raw['namespace'] : undefined;
       const core = resolveCore(c, bodyNs);
       const taskId = typeof raw['task_id'] === 'string' ? raw['task_id'] : caller.taskId;
-      const idemKey = typeof raw['idempotency_key'] === 'string' ? raw['idempotency_key'] : undefined;
+      const idemKey = typeof raw['idempotency_key'] === 'string' ? raw['idempotency_key'].slice(0, 128) : undefined;
 
       await authorizeCaller(policy, caller, 'link_entities', {
         ...raw,
@@ -870,6 +895,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
           defaultCore.cache.invalidateNamespace(core.config.namespace);
           return { ...res, namespace: core.config.namespace };
         },
+        { ops },
       );
       return c.json(replayed ? { ...result, idempotent_replay: true } : result);
     });
@@ -882,6 +908,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       try {
         body = logEventBodySchema.parse(await c.req.json());
       } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         const message = err instanceof z.ZodError
           ? err.errors.map(e => e.message).join(', ')
           : 'Invalid JSON body';
@@ -907,6 +934,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
           });
           return { event_id: ev.id, timestamp: ev.timestamp, namespace: core.config.namespace };
         },
+        { type: body.type, source: body.source ?? 'agent', session_id: body.session_id, content: body.content },
       );
       return c.json(replayed ? { ...result, idempotent_replay: true } : result);
     });
@@ -919,6 +947,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       try {
         body = pinRuleBodySchema.parse(await c.req.json());
       } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         const message = err instanceof z.ZodError
           ? err.errors.map(e => e.message).join(', ')
           : 'Invalid JSON body';
@@ -946,6 +975,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
             task_id: body.task_id ?? caller.taskId ?? null,
           },
         }),
+        { name: body.name, summary: body.summary, scope, properties: body.properties },
       );
       return c.json(replayed ? { ...result, idempotent_replay: true } : result);
     });
@@ -960,6 +990,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       try {
         body = handoffBodySchema.parse(await c.req.json());
       } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         const message = err instanceof z.ZodError
           ? err.errors.map(e => e.message).join(', ')
           : 'Invalid JSON body';
@@ -988,6 +1019,13 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
           artifacts: body.artifacts ?? [],
           open_issues: body.open_issues ?? [],
         }),
+        {
+          task_id: body.task_id,
+          status: body.status ?? 'handoff',
+          summary: body.summary,
+          artifacts: body.artifacts ?? [],
+          open_issues: body.open_issues ?? [],
+        },
       );
       return c.json(replayed ? { handoff, idempotent_replay: true } : { handoff }, 201);
     });
@@ -1019,13 +1057,16 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     task_id: z.string().max(128).optional(),
   });
 
-  app.post('/api/merge', async (c) => {
+  app.post('/api/merge',
+    bodyLimit({ maxSize: MAX_CONTEXT_BYTES, onError: (c) => c.json({ error: 'Payload too large' }, 413) }),
+    async (c) => {
     const caller = c.get('caller');
     const core = resolveCore(c);
     let body: z.infer<typeof mergeBodySchema>;
     try {
       body = mergeBodySchema.parse(await c.req.json());
     } catch (err) {
+      if (err instanceof Error && err.name === 'BodyLimitError') throw err;
       const message = err instanceof z.ZodError
         ? err.errors.map(e => e.message).join(', ')
         : 'Invalid JSON body';
@@ -1071,6 +1112,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       try {
         body = importBodySchema.parse(await c.req.json());
       } catch (err) {
+        if (err instanceof Error && err.name === 'BodyLimitError') throw err;
         const message = err instanceof z.ZodError
           ? err.errors.map(e => e.message).join(', ')
           : 'Invalid JSON body';
@@ -1119,6 +1161,9 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   // ─── Error handler ─────────────────────────────
 
   app.onError((err, c) => {
+    if (err.name === 'BodyLimitError') {
+      return c.json({ error: 'Payload too large' }, 413);
+    }
     if (
       err instanceof EngramPolicyError
       || (err && typeof err === 'object' && (err as { _tag?: unknown })._tag === 'EngramPolicyError')

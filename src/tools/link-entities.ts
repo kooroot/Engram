@@ -41,6 +41,9 @@ const deleteLinkOp = z.object({
 
 const linkOpSchema = z.union([createLinkOp, updateLinkOp, deleteLinkOp]);
 
+/** Shared Zod schema for validating normalized link operations (MCP + REST). */
+export const linkOpsArraySchema = z.array(linkOpSchema).min(1).max(50);
+
 const linkInputSchema = {
   operations: z.array(linkOpSchema).max(50).optional()
     .describe('Array of link operations (max 50). When omitted, a flat single op may be passed at the top level.'),
@@ -104,6 +107,7 @@ export function registerLinkEntitiesV2(server: McpServer, ctx: ToolRuntimeContex
           ctx.core.cache.invalidateNamespace(namespace);
           return { ...res, namespace };
         },
+        { ops },
       );
 
       return {

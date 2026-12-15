@@ -97,21 +97,25 @@ function snapshotSqlite(db: DbAdapter, srcPath: string, destPath: string): void 
 
 export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): BackupEntry {
   const root = backupRootDir(core);
-  fs.mkdirSync(root, { recursive: true });
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
   const dirName = opts.label ? `${ts}_${slug(opts.label)}` : ts;
   const targetDir = path.join(root, dirName);
-  fs.mkdirSync(targetDir, { recursive: true });
+  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
 
   const main = path.join(core.config.dataDir, core.config.dbFilename);
   const vec  = path.join(core.config.dataDir, core.config.vecDbFilename);
 
   if (fs.existsSync(main)) {
-    snapshotSqlite(core.mainDb.db, main, path.join(targetDir, core.config.dbFilename));
+    const destMain = path.join(targetDir, core.config.dbFilename);
+    snapshotSqlite(core.mainDb.db, main, destMain);
+    try { fs.chmodSync(destMain, 0o600); } catch { /* best-effort */ }
   }
   if (fs.existsSync(vec)) {
-    snapshotSqlite(core.vecDb.db, vec, path.join(targetDir, core.config.vecDbFilename));
+    const destVec = path.join(targetDir, core.config.vecDbFilename);
+    snapshotSqlite(core.vecDb.db, vec, destVec);
+    try { fs.chmodSync(destVec, 0o600); } catch { /* best-effort */ }
   }
 
   const meta: BackupMeta = {
@@ -130,7 +134,7 @@ export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): 
     source: os.hostname(),
     engramVersion: ENGRAM_VERSION,
   };
-  fs.writeFileSync(path.join(targetDir, 'meta.json'), JSON.stringify(meta, null, 2));
+  fs.writeFileSync(path.join(targetDir, 'meta.json'), JSON.stringify(meta, null, 2), { mode: 0o600 });
 
   if (!opts.silent) {
     const total = meta.totals.nodes + meta.totals.edges + meta.totals.events + meta.totals.history + meta.totals.usage + meta.totals.embeddings;

@@ -39,6 +39,9 @@ const deleteOp = z.object({
 
 const opSchema = z.union([createOp, updateOp, deleteOp]);
 
+/** Shared Zod schema for validating normalized mutation operations (MCP + REST). */
+export const mutateOpsArraySchema = z.array(opSchema).min(1).max(50);
+
 const mutateInputSchema = {
   operations: z.array(opSchema).max(50).optional()
     .describe('Array of mutation operations (max 50). When omitted, a flat single op may be passed at the top level.'),
@@ -113,6 +116,7 @@ export function registerMutateStateV2(server: McpServer, ctx: ToolRuntimeContext
           if (warnings.length > 0) payload['warnings'] = warnings;
           return payload;
         },
+        { ops },
       );
 
       return {

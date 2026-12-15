@@ -32,8 +32,10 @@ export interface StreamableMcpHandlerOptions {
   readonly enableJsonResponse?: boolean;
   /** Disable stateful sessions (every request runs in an ephemeral stateless transport). */
   readonly stateless?: boolean;
-  /** Max concurrent stateful sessions (LRU evicted). Default 200. */
+  /** Max concurrent stateful sessions globally. Default 200. */
   readonly maxSessions?: number;
+  /** Max concurrent stateful sessions per agent (prevents cross-agent eviction DoS). Default 20. */
+  readonly maxSessionsPerAgent?: number;
   /** Session idle timeout in ms. Default 30 minutes. */
   readonly sessionIdleMs?: number;
 }
@@ -50,10 +52,12 @@ export class StreamableMcpRouter {
   private readonly sessions = new Map<string, McpSessionEntry>();
   private readonly requestCallerStorage = new AsyncLocalStorage<CallerContext>();
   private readonly maxSessions: number;
+  private readonly maxSessionsPerAgent: number;
   private readonly sessionIdleMs: number;
 
   constructor(private readonly opts: StreamableMcpHandlerOptions) {
     this.maxSessions = opts.maxSessions ?? 200;
+    this.maxSessionsPerAgent = opts.maxSessionsPerAgent ?? 20;
     this.sessionIdleMs = opts.sessionIdleMs ?? 30 * 60_000;
   }
 
@@ -72,7 +76,12 @@ export class StreamableMcpRouter {
     );
   }
 
-  private evictStale(): void {
+  /**
+   * Sweep expired idle sessions and enforce per-agent + global session bounds
+   * without allowing one agent to evict another agent's active sessions (authz-13).
+   * Returns `false` if the global pool is full and `agentId` has no sessions of its own to evict.
+   */
+  private prepareSessionSlot(agentId: string): boolean {
     const now = Date.now();
     for (const [id, entry] of this.sessions) {
       if (now - entry.lastTouchedAt > this.sessionIdleMs) {
@@ -81,16 +90,39 @@ export class StreamableMcpRouter {
         void entry.server.close().catch(() => {});
       }
     }
-    while (this.sessions.size >= this.maxSessions) {
-      const oldestKey = this.sessions.keys().next().value;
-      if (!oldestKey) break;
-      const entry = this.sessions.get(oldestKey);
-      this.sessions.delete(oldestKey);
+
+    // Collect this agent's sessions in LRU order (Map iteration order)
+    const ownKeys: string[] = [];
+    for (const [id, entry] of this.sessions) {
+      if (entry.ownerAgentId === agentId) ownKeys.push(id);
+    }
+
+    // Enforce per-agent cap by evicting ONLY this agent's oldest sessions
+    while (ownKeys.length >= this.maxSessionsPerAgent) {
+      const evictId = ownKeys.shift()!;
+      const entry = this.sessions.get(evictId);
+      this.sessions.delete(evictId);
       if (entry) {
         void entry.transport.close().catch(() => {});
         void entry.server.close().catch(() => {});
       }
     }
+
+    // Enforce global cap without evicting other agents' active sessions
+    if (this.sessions.size >= this.maxSessions) {
+      if (ownKeys.length > 0) {
+        const evictId = ownKeys.shift()!;
+        const entry = this.sessions.get(evictId);
+        this.sessions.delete(evictId);
+        if (entry) {
+          void entry.transport.close().catch(() => {});
+          void entry.server.close().catch(() => {});
+        }
+      } else {
+        return false;
+      }
+    }
+    return true;
   }
 
   async handle(c: HonoContext, caller: CallerContext): Promise<Response> {
@@ -157,7 +189,8 @@ export class StreamableMcpRouter {
     let parsedBody: unknown;
     try {
       parsedBody = await c.req.json();
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.name === 'BodyLimitError') throw err;
       return c.json(
         { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error: invalid JSON' }, id: null },
         400,
@@ -166,7 +199,12 @@ export class StreamableMcpRouter {
 
     // Stateful initialize request (default unless explicitly configured stateless)
     if (!this.opts.stateless && isInitializeMessage(parsedBody)) {
-      this.evictStale();
+      if (!this.prepareSessionSlot(caller.agentId)) {
+        return c.json(
+          { jsonrpc: '2.0', error: { code: -32000, message: 'Server busy: maximum active MCP sessions reached' }, id: null },
+          503,
+        );
+      }
       const initCaller = caller;
       const server = createMcpServerForCaller(
         this.opts.core,

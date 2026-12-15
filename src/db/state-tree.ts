@@ -21,6 +21,17 @@ import type { EventLog } from './event-log.js';
 
 type Stmt = DbStatement;
 
+/** Upper bound on serialized node properties JSON (storage-19: prevents unbounded merge bloat). */
+const MAX_PROPERTIES_JSON_BYTES = 256 * 1024;
+
+function serializeBoundedProperties(props: Record<string, unknown>): string {
+  const json = JSON.stringify(props);
+  if (Buffer.byteLength(json, 'utf8') > MAX_PROPERTIES_JSON_BYTES) {
+    throw new Error(`Node properties exceed maximum serialized size (${MAX_PROPERTIES_JSON_BYTES} bytes)`);
+  }
+  return json;
+}
+
 /**
  * Callback invoked after a successful mutation with affected node IDs.
  * May be async — returned promises are awaited in the background (fire-and-forget).
@@ -602,7 +613,7 @@ export class StateTree {
               this.updateNodeStmt.run({
                 id: existing.id,
                 name: existing.name, // keep canonical existing name
-                properties: JSON.stringify(mergedProps),
+                properties: serializeBoundedProperties(mergedProps),
                 summary: op.summary ?? existing.summary,
                 confidence: mergedConfidence,
                 event_id: null,
@@ -640,7 +651,7 @@ export class StateTree {
               id,
               type: op.type,
               name: op.name,
-              properties: JSON.stringify(op.properties ?? {}),
+              properties: serializeBoundedProperties(op.properties ?? {}),
               summary: op.summary ?? null,
               confidence: op.confidence ?? 1.0,
               event_id: null,
@@ -681,7 +692,7 @@ export class StateTree {
             this.updateNodeStmt.run({
               id: op.node_id,
               name: op.name ?? existing.name,
-              properties: JSON.stringify(currentProps),
+              properties: serializeBoundedProperties(currentProps),
               summary: op.summary ?? existing.summary,
               confidence: op.confidence ?? existing.confidence,
               event_id: null,
@@ -1005,7 +1016,7 @@ export class StateTree {
       this.updateNodeStmt.run({
         id: target.id,
         name: target.name,
-        properties: JSON.stringify(merged),
+        properties: serializeBoundedProperties(merged),
         summary: mergedSummary,
         confidence: target.confidence,
         event_id: null,

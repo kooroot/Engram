@@ -9,8 +9,7 @@ import {
   type SpawnFn,
 } from '../../src/twin/providers.js';
 import { runAutosave } from '../../src/twin/autosave.js';
-import { loadConfig } from '../../src/config/index.js';
-import { createEngramServer, type EngramServer } from '../../src/server.js';
+import { createEngramCore, type EngramCore } from '../../src/service.js';
 import path from 'node:path';
 import fs from 'node:fs';
 
@@ -737,19 +736,18 @@ describe('extractWithProvider dispatch', () => {
 const TEST_DATA_DIR = path.join(import.meta.dirname, '..', '.test-data', 'twin-autosave');
 
 describe('runAutosave', () => {
-  let engram: EngramServer;
+  let engram: EngramCore;
   let transcriptPath: string;
 
   beforeEach(() => {
     if (fs.existsSync(TEST_DATA_DIR)) fs.rmSync(TEST_DATA_DIR, { recursive: true });
     fs.mkdirSync(TEST_DATA_DIR, { recursive: true });
-    const config = loadConfig({ dataDir: TEST_DATA_DIR });
-    engram = createEngramServer(config);
+    engram = createEngramCore({ dataDir: TEST_DATA_DIR }, { disableAutoEmbed: true });
     transcriptPath = path.join(TEST_DATA_DIR, 'transcript.txt');
   });
 
-  afterEach(() => {
-    engram.close();
+  afterEach(async () => {
+    await engram.closeAsync();
     if (fs.existsSync(TEST_DATA_DIR)) fs.rmSync(TEST_DATA_DIR, { recursive: true });
   });
 

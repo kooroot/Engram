@@ -59,6 +59,13 @@ export function registerHandoffPack(server: McpServer, ctx: ToolRuntimeContext):
             artifacts: input.artifacts ?? [],
             open_issues: input.open_issues ?? [],
           }),
+          {
+            task_id: input.task_id,
+            status: input.status ?? 'handoff',
+            summary: input.summary!.trim(),
+            artifacts: input.artifacts ?? [],
+            open_issues: input.open_issues ?? [],
+          },
         );
 
         return {
