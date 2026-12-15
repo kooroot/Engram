@@ -17,7 +17,7 @@ const TokenEntrySchema = z.object({
   token_sha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
   agent_id: z.string().min(1).max(128),
   role: z.string().max(64).optional(),
-  default_namespace: z.string().max(64).optional(),
+  default_namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_.:-]+$/).optional(),
   read_scopes: z.array(scopeString).default(['global']),
   write_scopes: z.array(scopeString).default([]),
 }).strict().refine(v => Boolean(v.token || v.token_sha256), {
@@ -31,7 +31,7 @@ const OAuthClientSchema = z.object({
   redirect_uris: z.array(z.string().url()).default([]),
   agent_id: z.string().min(1).max(128),
   role: z.string().max(64).optional(),
-  default_namespace: z.string().max(64).optional(),
+  default_namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_.:-]+$/).optional(),
   read_scopes: z.array(scopeString).default(['global']),
   write_scopes: z.array(scopeString).default([]),
 }).strict();
@@ -74,9 +74,17 @@ export function resolveTokensFilePath(dataDir?: string, explicitPath?: string): 
 }
 
 export function loadTokensFile(filePath: string): TokensFileConfig {
-  const raw = fs.readFileSync(filePath, 'utf8');
-  const parsed = parseYaml(raw) ?? {};
-  return TokensFileSchema.parse(parsed);
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error('tokens.yaml must be a regular file');
+    if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+      throw new Error('tokens.yaml must be private (run chmod 600)');
+    }
+    return TokensFileSchema.parse(parseYaml(fs.readFileSync(fd, 'utf8')) ?? {});
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 interface CompiledToken {
@@ -187,6 +195,7 @@ export class CallerResolver {
       if (dynamic) {
         return {
           ...dynamic,
+          defaultNamespace: headers.namespace ?? dynamic.defaultNamespace,
           taskId: headers.taskId ?? dynamic.taskId,
         };
       }
@@ -198,6 +207,7 @@ export class CallerResolver {
       if (timingSafeDigestEqual(entry.digest, providedDigest)) {
         return {
           ...entry.caller,
+          defaultNamespace: headers.namespace ?? entry.caller.defaultNamespace,
           agentId: entry.allowHeaderAgentOverride && headers.agentId
             ? headers.agentId
             : entry.caller.agentId,

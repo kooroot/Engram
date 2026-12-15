@@ -63,7 +63,7 @@ const VOCAB = ('engram memory graph node edge sqlite vector embedding context se
   'design decision insight fact latency benchmark profile optimize dedup merge archive decay confidence namespace ' +
   'rest api rate token bucket metrics prometheus log event checksum chain history version prune compact maintenance').split(' ');
 
-function synthName(rng: () => number, words = 3 + Math.floor(4 * Math.random())): string {
+function synthName(rng: () => number, words = 3 + Math.floor(4 * rng())): string {
   const parts: string[] = [];
   for (let i = 0; i < words; i++) parts.push(VOCAB[Math.floor(rng() * VOCAB.length)]);
   return parts.join(' ') + ' ' + Math.floor(rng() * 100000); // suffix keeps names distinct
@@ -93,7 +93,6 @@ function populate(core: EngramCore, nNodes: number, seed = 42) {
     VALUES (?,?,?,?,?,?,?,?,1,0,?)`);
   const insEdge = db.prepare(`INSERT OR IGNORE INTO edges (id,source_id,predicate,target_id,properties,confidence,created_at,updated_at,version,archived,namespace)
     VALUES (?,?,?,?,'{}',1.0,?,?,1,0,?)`);
-  const insEvent = db.prepare(`INSERT INTO events (type,source,content,state_ref,checksum,namespace) VALUES ('mutation','agent',?,?,?,?)`);
   const insHist = db.prepare(`INSERT INTO node_history (node_id,version,properties,changed_by,namespace) VALUES (?,?,?,NULL,?)`);
 
   const ids: string[] = [];
@@ -129,11 +128,10 @@ function populate(core: EngramCore, nNodes: number, seed = 42) {
       const ts = now();
       insEdge.run(ulid(), src, preds[Math.floor(rng() * preds.length)], dst, ts, ts, ns);
     }
-    // events ~2x nodes
-    let prev = '';
+    // Keep the journal valid so the benchmark exercises the same append path as the CLI.
     for (let i = 0; i < nNodes * 2; i++) {
-      const content = JSON.stringify({ operations: [{ op: 'create', type: 'fact', name: synthName(rng) }] });
-      insEvent.run(content, null, 'deadbeef', ns);
+      const content = { operations: [{ op: 'create', type: 'fact', name: synthName(rng) }] };
+      core.eventLog.append({ type: 'mutation', source: 'agent', content });
     }
   });
   txn();

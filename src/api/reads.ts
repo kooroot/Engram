@@ -1,3 +1,4 @@
+import { READ_SCOPE_REGEX } from '../tools/context.js';
 import { EVENT_TYPES } from '../types/event.js';
 import type { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -12,14 +13,14 @@ const contextBodySchema = z.object({
   entities: z.array(z.string().max(512)).max(20).optional(),
   max_tokens: z.number().min(100).max(8000).optional(),
   strategy: z.enum(['graph', 'semantic', 'hybrid']).optional(),
-  read_scopes: z.array(z.string().max(64)).max(16).optional(),
+  read_scopes: z.array(z.string().max(64).regex(READ_SCOPE_REGEX)).max(16).optional(),
 });
 
 const briefBodySchema = z.object({
   project: z.string().max(64).optional(),
   task_id: z.string().max(128).optional(),
   max_tokens: z.number().min(100).max(8000).optional(),
-  read_scopes: z.array(z.string().max(64)).max(16).optional(),
+  read_scopes: z.array(z.string().max(64).regex(READ_SCOPE_REGEX)).max(16).optional(),
 });
 
 
@@ -41,11 +42,8 @@ export function registerReads(app: Hono<AppEnv>, ctx: RouteContext): void {
     await authorizeCaller(policy, caller, 'list_namespaces', {});
     const all = svc.listNamespaces(defaultCore);
     const visible = all.filter(ns => scopeAllowed(caller.readScopes, ns));
-    const current = scopeAllowed(caller.readScopes, defaultCore.config.namespace)
-      ? defaultCore.config.namespace
-      : (caller.defaultNamespace && scopeAllowed(caller.readScopes, caller.defaultNamespace)
-        ? caller.defaultNamespace
-        : null);
+    const requested = resolveCore(c).config.namespace;
+    const current = scopeAllowed(caller.readScopes, requested) ? requested : null;
     return c.json({ namespaces: visible, current });
   });
 
@@ -55,7 +53,7 @@ export function registerReads(app: Hono<AppEnv>, ctx: RouteContext): void {
     const caller = c.get('caller');
     const days = safeInt(c.req.query('days'), 7);
     const sinceMs = Date.now() - days * 86_400_000;
-    const nsFilter = c.req.query('namespace') || undefined;
+    const nsFilter = c.req.query('namespace') || c.req.header('x-engram-namespace') || undefined;
 
     if (nsFilter) {
       await authorizeReadNamespace(c, 'get_usage', nsFilter);

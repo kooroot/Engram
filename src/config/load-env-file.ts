@@ -1,62 +1,53 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseEnv } from 'node:util';
 
-/**
- * Parses a shell-style env file (lines like `export FOO=bar` or `FOO=bar`)
- * and applies entries to `process.env`. Existing process.env entries are NEVER
- * overwritten — explicit env always wins over file. Lines starting with `#`
- * and blank lines are ignored. Single- or double-quoted values are unquoted.
- *
- * Returns the list of keys actually set (not the ones skipped).
- */
-export function loadEnvFile(filePath: string): string[] {
-  if (!fs.existsSync(filePath)) return [];
-  let content: string;
+function readFile(filePath: string): NodeJS.ProcessEnv {
+  let fd: number;
   try {
-    content = fs.readFileSync(filePath, 'utf8');
-  } catch {
-    return [];
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw err;
   }
-  const set: string[] = [];
-  for (const rawLine of content.split('\n')) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const m = line.match(/^(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$/);
-    if (!m) continue;
-    const key = m[1];
-    if (process.env[key] !== undefined) continue;
-    let value = m[2];
-    if (
-      (value.startsWith("'") && value.endsWith("'")) ||
-      (value.startsWith('"') && value.endsWith('"'))
-    ) {
-      value = value.slice(1, -1);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Expected a private regular file: ${filePath}`);
+    if (process.platform !== 'win32' && (stat.mode & 0o077)) fs.fchmodSync(fd, 0o600);
+    const body = fs.readFileSync(fd, 'utf8');
+    const values = parseEnv(body);
+    // Reject malformed auth declarations instead of silently turning off auth.
+    if (/^\s*(?:export\s+)?ENGRAM_API_TOKEN\b/m.test(body) && values.ENGRAM_API_TOKEN === undefined) {
+      throw new Error(`Invalid ENGRAM_API_TOKEN declaration in ${filePath}`);
     }
-    process.env[key] = value;
-    set.push(key);
+    return values;
+  } finally {
+    fs.closeSync(fd);
   }
-  return set;
 }
 
-/**
- * Loads engram.env from the conventional locations (in order):
- *   1. `<dataDir>/engram.env` if `dataDir` is provided or `ENGRAM_DATA_DIR` is set
- *   2. `~/.engram/engram.env` (the onboard default)
- *
- * Skipped entirely if `ENGRAM_NO_ENV_FILE=1`.
- */
-export function autoLoadEngramEnv(dataDir?: string): void {
-  if (process.env['ENGRAM_NO_ENV_FILE'] === '1') return;
-  const seen = new Set<string>();
-  const candidates: string[] = [];
-  const explicitDataDir = dataDir ?? process.env['ENGRAM_DATA_DIR'];
-  if (explicitDataDir) candidates.push(path.join(explicitDataDir, 'engram.env'));
-  candidates.push(path.join(os.homedir(), '.engram', 'engram.env'));
-  for (const p of candidates) {
-    const abs = path.resolve(p);
-    if (seen.has(abs)) continue;
-    seen.add(abs);
-    loadEnvFile(abs);
+function envPath(dataDir?: string): string {
+  return path.join(dataDir ?? process.env.ENGRAM_DATA_DIR ?? path.join(os.homedir(), '.engram'), 'engram.env');
+}
+
+/** Library use is scoped to the selected data directory, never process-global. */
+export function readEngramEnv(dataDir?: string): NodeJS.ProcessEnv {
+  if (process.env.ENGRAM_NO_ENV_FILE === '1') return process.env;
+  return { ...readFile(envPath(dataDir)), ...process.env };
+}
+
+/** Explicit opt-in for CLI/process-wide loading. Existing environment wins. */
+export function loadEnvFile(filePath: string): string[] {
+  const keys: string[] = [];
+  for (const [key, value] of Object.entries(readFile(filePath))) {
+    if (value === undefined || process.env[key] !== undefined) continue;
+    process.env[key] = value;
+    keys.push(key);
   }
+  return keys;
+}
+
+export function autoLoadEngramEnv(dataDir?: string): void {
+  if (process.env.ENGRAM_NO_ENV_FILE !== '1') loadEnvFile(envPath(dataDir));
 }

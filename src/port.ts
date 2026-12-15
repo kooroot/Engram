@@ -17,7 +17,7 @@ import type { EngramCore } from './service.js';
 import { ulid } from 'ulid';
 import type { Node, Edge, Event } from './types/index.js';
 import { nodeFromRow, edgeFromRow, eventFromRow } from './types/index.js';
-import type { NodeRow, EdgeRow, EventRow } from './types/index.js';
+import { eventRows } from './db/event-integrity.js';
 import { safeJsonParse } from './utils.js';
 import { z } from 'zod';
 
@@ -46,69 +46,59 @@ export interface ExportOptions {
   includeHistory?: boolean;
 }
 
-export function exportNamespace(core: EngramCore, opts: ExportOptions = {}): ExportBundle {
-  const ns = core.config.namespace;
-  const includeArchived = opts.includeArchived ?? true;
-  const includeEvents = opts.includeEvents ?? true;
-  const includeHistory = opts.includeHistory ?? true;
+type ExportSource = Pick<EngramCore, 'db' | 'config'>;
 
-  const nodeRows = core.db
-    .prepare(
-      includeArchived
-        ? 'SELECT * FROM nodes WHERE namespace = ? ORDER BY created_at'
-        : 'SELECT * FROM nodes WHERE namespace = ? AND archived = 0 ORDER BY created_at'
-    )
-    .all(ns) as NodeRow[];
+export const BUNDLE_SECTIONS = ['nodes', 'edges', 'events', 'history'] as const;
+export type BundleSection = typeof BUNDLE_SECTIONS[number];
+export type TransferRows = Omit<ExportBundle, BundleSection> & {
+  [K in BundleSection]: Iterable<ExportBundle[K][number]>;
+};
 
-  const includedNodeIds = new Set(nodeRows.map(row => row.id));
-
-  const edgeRows = (core.db
-    .prepare(
-      includeArchived
-        ? 'SELECT * FROM edges WHERE namespace = ? ORDER BY created_at'
-        : 'SELECT * FROM edges WHERE namespace = ? AND archived = 0 ORDER BY created_at'
-    )
-    .all(ns) as EdgeRow[]).filter(
-      row => includedNodeIds.has(row.source_id) && includedNodeIds.has(row.target_id)
-    );
-
-  const eventRows = includeEvents
-    ? (core.db
-        .prepare('SELECT * FROM events WHERE namespace = ? ORDER BY id')
-        .all(ns) as EventRow[])
-    : [];
-
-  const historyRows = includeHistory
-    ? (core.db
-        .prepare('SELECT * FROM node_history WHERE namespace = ? ORDER BY node_id, version')
-        .all(ns) as Array<{
-          node_id: string;
-          version: number;
-          properties: string;
-          changed_by: number | null;
-          timestamp: string;
-          source_agent?: string | null;
-        }>)
-    : [];
-
-  const filteredHistoryRows = historyRows.filter(row => includedNodeIds.has(row.node_id));
-
+/** The caller keeps a read transaction open while consuming these cursors. */
+export function exportRows(core: ExportSource, opts: ExportOptions): TransferRows {
+  const { db, config: { namespace } } = core;
+  const active = opts.includeArchived === false;
+  function* mapped<T, R>(sql: string, convert: (row: T) => R) {
+    for (const row of db.prepare(sql).iterate(namespace)) yield convert(row as T);
+  }
+  function* events() {
+    if (opts.includeEvents === false) return;
+    for (const event of eventRows(db, namespace)) yield eventFromRow(event);
+  }
+  type HistoryRow = Omit<ExportBundle['history'][number], 'properties'> & { properties: string };
   return {
     version: EXPORT_VERSION,
-    namespace: ns,
+    namespace,
     exported_at: new Date().toISOString(),
-    nodes: nodeRows.map(nodeFromRow),
-    edges: edgeRows.map(edgeFromRow),
-    events: eventRows.map(eventFromRow),
-    history: filteredHistoryRows.map(r => ({
-      node_id: r.node_id,
-      version: r.version,
-      properties: safeJsonParse(r.properties),
-      changed_by: r.changed_by,
-      timestamp: r.timestamp,
-      ...(r.source_agent !== undefined ? { source_agent: r.source_agent } : {}),
+    nodes: mapped(`SELECT * FROM nodes WHERE namespace = ? ${active ? 'AND archived = 0' : ''} ORDER BY created_at, id`, nodeFromRow),
+    edges: mapped(`
+      SELECT e.* FROM edges e
+      JOIN nodes s ON s.id = e.source_id AND s.namespace = e.namespace
+      JOIN nodes t ON t.id = e.target_id AND t.namespace = e.namespace
+      WHERE e.namespace = ? ${active ? 'AND e.archived = 0 AND s.archived = 0 AND t.archived = 0' : ''}
+      ORDER BY e.created_at, e.id
+    `, edgeFromRow),
+    events: events(),
+    history: opts.includeHistory === false ? [] : mapped(`
+      SELECT h.* FROM node_history h JOIN nodes n ON n.id = h.node_id AND n.namespace = h.namespace
+      WHERE h.namespace = ? ${active ? 'AND n.archived = 0' : ''}
+      ORDER BY h.node_id, h.version
+    `, (row: HistoryRow) => ({
+      node_id: row.node_id, version: row.version, properties: safeJsonParse(row.properties),
+      changed_by: row.changed_by, timestamp: row.timestamp,
+      ...(row.source_agent !== undefined ? { source_agent: row.source_agent } : {}),
     })),
   };
+}
+
+export function exportNamespace(core: ExportSource, opts: ExportOptions = {}): ExportBundle {
+  return core.db.transaction(() => {
+    const rows = exportRows(core, opts);
+    return {
+      ...rows, nodes: [...rows.nodes], edges: [...rows.edges],
+      events: [...rows.events], history: [...rows.history],
+    };
+  })();
 }
 
 export interface ImportOptions {
@@ -133,29 +123,40 @@ export interface ImportResult {
 }
 
 const VALID_IMPORT_STRATEGIES = new Set(['skip', 'overwrite', 'merge', 'reassign']);
-const MAX_IMPORT_ROWS = 100_000;
 const idSchema = z.string().min(1).max(128);
-const importBundleSchema = z.object({
+const timestamp = z.string().min(1).max(64);
+const properties = z.record(z.unknown());
+const stateFields = {
+  id: idSchema, properties, confidence: z.number().finite(), version: z.number().int().positive(),
+  created_at: timestamp, updated_at: timestamp, archived: z.boolean(), event_id: z.number().int().nullable(),
+  source_agent: z.string().nullish(), task_id: z.string().nullish(),
+};
+const rowSchemas = {
+  nodes: z.object({ ...stateFields, type: z.string(), name: z.string(), summary: z.string().nullable() }),
+  edges: z.object({ ...stateFields, source_id: idSchema, target_id: idSchema, predicate: z.string() }),
+  events: z.object({
+    id: z.number().int().positive(), timestamp, type: z.enum(['observation', 'action', 'mutation', 'query', 'system']),
+    source: z.enum(['user', 'agent', 'system']), content: properties, state_ref: z.array(z.string()).nullish(),
+    session_id: z.string().nullish(), agent_id: z.string().nullish(), role: z.string().nullish(), task_id: z.string().nullish(),
+  }),
+  history: z.object({
+    node_id: idSchema, version: z.number().int().positive(), properties, timestamp,
+    changed_by: z.number().int().nullish(), source_agent: z.string().nullish(),
+  }),
+};
+const rows = z.custom<unknown[]>(Array.isArray);
+export const importBundleSchema = z.object({
   version: z.literal(EXPORT_VERSION),
   namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_\-.:]+$/),
-  exported_at: z.string().min(1).max(64),
-  nodes: z.array(z.object({
-    id: idSchema, type: z.string().min(1).max(64), name: z.string().min(1).max(512),
-  }).passthrough()).max(MAX_IMPORT_ROWS),
-  edges: z.array(z.object({
-    id: idSchema, source_id: idSchema, target_id: idSchema,
-    predicate: z.string().min(1).max(128),
-  }).passthrough()).max(MAX_IMPORT_ROWS),
-  events: z.array(z.object({
-    id: z.number().int().positive(), timestamp: z.string().min(1).max(64),
-    type: z.string().min(1).max(64), source: z.string().min(1).max(64),
-    content: z.record(z.unknown()),
-  }).passthrough()).max(MAX_IMPORT_ROWS),
-  history: z.array(z.object({
-    node_id: idSchema, version: z.number().int().positive(),
-    properties: z.record(z.unknown()), timestamp: z.string().min(1).max(64),
-  }).passthrough()).max(MAX_IMPORT_ROWS),
+  exported_at: timestamp,
+  nodes: rows, edges: rows, events: rows, history: rows,
 }).strict();
+
+// Both JSON transports validate one row at a time before the first write.
+export function validateImportRow(section: BundleSection, index: number, row: unknown): void {
+  const result = rowSchemas[section].safeParse(row);
+  if (!result.success) throw new Error(`Invalid export bundle: ${section}[${index}] ${result.error.issues[0]?.message}`);
+}
 
 /**
  * Import a previously-exported bundle into a namespace.
@@ -171,8 +172,15 @@ export function importBundle(
   opts: ImportOptions = {},
 ): ImportResult {
   const parsed = importBundleSchema.safeParse(bundle);
-  if (!parsed.success) throw new Error(`Invalid export bundle: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`);
+  if (!parsed.success) throw new Error(`Invalid export bundle: ${parsed.error.issues[0]?.message}`);
+  for (const section of BUNDLE_SECTIONS) {
+    for (const [index, row] of bundle[section].entries()) validateImportRow(section, index, row);
+  }
+  return importValidatedRows(core, bundle, opts);
+}
 
+/** Apply validated, ordered records in one transaction, regardless of input transport. */
+export function importValidatedRows(core: EngramCore, bundle: TransferRows, opts: ImportOptions): ImportResult {
   const targetNs = opts.targetNamespace ?? bundle.namespace;
   const strategy = opts.conflictStrategy ?? 'skip';
   if (!VALID_IMPORT_STRATEGIES.has(strategy)) {
@@ -180,7 +188,7 @@ export function importBundle(
       `Invalid import strategy '${String(strategy)}'. Expected one of: skip, overwrite, merge, reassign`,
     );
   }
-  if (!/^[a-zA-Z0-9_\-.:]+$/.test(targetNs)) {
+  if (targetNs.length > 64 || !/^[a-zA-Z0-9_\-.:]+$/.test(targetNs)) {
     throw new Error(`Invalid target namespace format: ${targetNs}`);
   }
 
@@ -243,11 +251,7 @@ export function importBundle(
       source_agent = excluded.source_agent,
       task_id = excluded.task_id
   `);
-  const insertEvent = core.db.prepare(`
-    INSERT INTO events
-      (timestamp, type, source, session_id, content, state_ref, checksum, namespace, agent_id, role, task_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  const target = core.forNamespace(targetNs);
   const insertHistory = core.db.prepare(`
     INSERT INTO node_history (node_id, version, properties, changed_by, namespace, timestamp, source_agent)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -262,82 +266,50 @@ export function importBundle(
     // Pass 1: events FIRST so nodes/edges/history can remap event_id cleanly
     // under PRAGMA foreign_keys = ON even when importing into a brand-new DB.
     // Deduplicate existing events and chain checksums onto the namespace tail.
-    const existingEvents = core.db
-      .prepare(`SELECT id, timestamp, type, source, session_id, content, state_ref,
-                       checksum, agent_id, role, task_id
-                FROM events WHERE namespace = ? ORDER BY id ASC`)
-      .all(targetNs) as Array<{
-        id: number;
-        timestamp: string;
-        type: string;
-        source: string;
-        session_id: string | null;
-        content: string;
-        state_ref: string | null;
-        checksum: string | null;
-        agent_id: string | null;
-        role: string | null;
-        task_id: string | null;
-      }>;
-
-    let prevChecksum = existingEvents.length > 0
-      ? (existingEvents[existingEvents.length - 1]!.checksum ?? '')
-      : '';
     const eventSignature = (event: {
       timestamp: string; type: string; source: string; session_id?: string | null;
       content: string; state_ref?: string | null; agent_id?: string | null;
       role?: string | null; task_id?: string | null;
-    }) => JSON.stringify([
+    }) => createHash('sha256').update(JSON.stringify([
       event.timestamp, event.type, event.source, event.session_id ?? null,
       event.content, event.state_ref ?? null, event.agent_id ?? null,
       event.role ?? null, event.task_id ?? null,
-    ]);
-    const existingEventSig = new Map<string, number[]>();
-    for (const ev of existingEvents) {
-      const sig = eventSignature(ev);
-      const ids = existingEventSig.get(sig);
-      if (ids) ids.push(ev.id);
-      else existingEventSig.set(sig, [ev.id]);
-    }
-
+    ])).digest('hex');
     const eventIdMap = new Map<number, number>();
-    const consumedEventSigs = new Map<string, number>();
-    for (const event of bundle.events) {
-      const contentStr = JSON.stringify(event.content);
-      const stateRefStr = event.state_ref ? JSON.stringify(event.state_ref) : null;
-      const sig = eventSignature({
-        ...event,
-        content: contentStr,
-        state_ref: stateRefStr,
-      });
-      const occurrence = consumedEventSigs.get(sig) ?? 0;
-      consumedEventSigs.set(sig, occurrence + 1);
-      const existingEvId = existingEventSig.get(sig)?.[occurrence];
-      if (existingEvId !== undefined) {
-        if (typeof event.id === 'number') eventIdMap.set(event.id, existingEvId);
-        continue;
+    function existingEvents() {
+      // Keep only fixed-size digests and IDs. Popping a reversed list consumes
+      // duplicate occurrences in order, including events with equal timestamps.
+      const existing = new Map<string, number[]>();
+      for (const row of eventRows(core.db, targetNs)) {
+        const sig = eventSignature(row);
+        const ids = existing.get(sig);
+        if (ids) ids.push(row.id);
+        else existing.set(sig, [row.id]);
       }
-
-      const chainedChecksum = createHash('sha256')
-        .update(prevChecksum + contentStr)
-        .digest('hex');
-
-      const info = insertEvent.run(
-        event.timestamp, event.type, event.source, event.session_id ?? null,
-        contentStr,
-        stateRefStr,
-        chainedChecksum, targetNs,
-        event.agent_id ?? null,
-        event.role ?? null,
-        event.task_id ?? null,
-      );
-      const newId = Number(info.lastInsertRowid);
-      prevChecksum = chainedChecksum;
-      if (typeof event.id === 'number') {
-        eventIdMap.set(event.id, newId);
-      }
-      result.importedEvents++;
+      for (const ids of existing.values()) ids.reverse();
+      return existing;
     }
+    function* newEvents(): Generator<Event> {
+      let existing: Map<string, number[]> | undefined;
+      for (const event of bundle.events) {
+        existing ??= existingEvents();
+        if (existing.size) {
+          const sig = eventSignature({
+            ...event, content: JSON.stringify(event.content),
+            state_ref: event.state_ref ? JSON.stringify(event.state_ref) : null,
+          });
+          const ids = existing.get(sig);
+          const id = ids?.pop();
+          if (ids && !ids.length) existing.delete(sig);
+          if (id !== undefined) {
+            eventIdMap.set(event.id, id);
+            continue;
+          }
+        }
+        yield event;
+      }
+    }
+    result.importedEvents = target.eventLog.appendImported(newEvents(), eventIdMap);
 
     const resolveEventId = (origId: number | null | undefined): number | null => {
       if (origId == null) return null;
@@ -402,6 +374,9 @@ export function importBundle(
     for (const edge of bundle.edges) {
       const srcId = idMap.get(edge.source_id) ?? edge.source_id;
       const tgtId = idMap.get(edge.target_id) ?? edge.target_id;
+      if (!existsNode.get(srcId, targetNs) || !existsNode.get(tgtId, targetNs)) {
+        throw new Error(`Invalid export bundle: edge ${edge.id} has an endpoint outside ${targetNs}`);
+      }
       const edgeId = strategy === 'reassign' ? ulid() : edge.id;
 
       // C-A1 (edges): refuse cross-namespace edge ID collisions
@@ -444,6 +419,7 @@ export function importBundle(
     // Pass 4: history (deduplicated by node_id + version + namespace)
     for (const h of bundle.history) {
       const nodeId = idMap.get(h.node_id) ?? h.node_id;
+      if (!existsNode.get(nodeId, targetNs)) throw new Error(`Invalid export bundle: history for unknown node ${nodeId}`);
       if (historyExists.get(nodeId, h.version, targetNs)) continue;
       insertHistory.run(
         nodeId, h.version, JSON.stringify(h.properties ?? {}),
@@ -455,6 +431,6 @@ export function importBundle(
 
   txn.immediate();
   core.cache.invalidateNamespace(targetNs);
-  core.stateTree.notifyExternalMutation([...affectedNodeIds]);
+  target.stateTree.notifyExternalMutation([...affectedNodeIds]);
   return result;
 }

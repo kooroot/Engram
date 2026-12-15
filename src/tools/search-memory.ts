@@ -73,12 +73,17 @@ async function runSearch(
   }
 
   if (!vectorStore.isVecEnabled) {
+    const stored = vectorStore.tableDimension();
+    const configured = embeddingProvider.dimension;
+    const message = stored !== null && stored !== configured
+      ? `Vector dimension mismatch: index has ${stored}, provider uses ${configured}. Select a matching model or rebuild the shared vector index.`
+      : 'sqlite-vec extension not available. Vector search is disabled.';
     return {
       content: [{
         type: 'text' as const,
         text: JSON.stringify({
           results: [],
-          message: 'sqlite-vec extension not available. Vector search is disabled.',
+          message,
         }),
       }],
     };
@@ -97,9 +102,7 @@ async function runSearch(
     if (result.source_type !== 'node') return true;
     const namespace = result.namespace ?? vectorStore.ns;
     const node = core.forNamespace(namespace).stateTree.getNode(result.source_id);
-    if (node && !node.archived) return true;
-    core.forNamespace(namespace).vectorStore.removeBySource('node', result.source_id);
-    return false;
+    return node != null && !node.archived;
   });
 
   const filtered = liveResults

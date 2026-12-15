@@ -102,7 +102,8 @@ export class EngineCache {
    *  immediately on subsequent multi-scope or remote MCP reads. */
   invalidateNamespace(namespace: string): void {
     for (const [key, entry] of this.contextCache) {
-      if (entry.scopes.size === 0 || entry.scopes.has(namespace) || entry.scopes.has('*')) {
+      if (entry.scopes.size === 0 || entry.scopes.has(namespace)
+        || [...entry.scopes].some(scope => scope.endsWith('*') && namespace.startsWith(scope.slice(0, -1)))) {
         this.contextCache.delete(key);
       }
     }

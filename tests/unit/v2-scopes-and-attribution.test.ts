@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { openDatabase } from '../../src/db/driver.js';
@@ -50,8 +51,8 @@ describe('Engram v2 — Zero-Downtime Migrations (013 & 014)', () => {
     `).run();
     db.prepare(`
       INSERT INTO events (type, source, content, checksum, namespace)
-      VALUES ('observation', 'user', '{"legacy":true}', 'abc', 'default')
-    `).run();
+      VALUES ('observation', 'user', '{"legacy":true}', ?, 'default')
+    `).run(createHash('sha256').update('{"legacy":true}').digest('hex'));
     db.close();
 
     // Open through v2 createEngramCore — must auto-apply 013 & 014 cleanly

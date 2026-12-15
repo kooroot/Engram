@@ -1,5 +1,5 @@
 import { normalizeName } from '../engine/dedup.js';
-import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, openSync, readSync, fstatSync } from 'node:fs';
 import type { EngramCore } from '../service.js';
 import type { CreateLinkOp } from '../types/operations.js';
 import { extractWithProvider, type ProviderName } from './providers.js';
@@ -10,7 +10,7 @@ export interface AutosaveReport {
   updated: number;
   skipped: number;
   /** Reason for skipping (only set when skipped > 0). */
-  skipReason?: 'too_small';
+  skipReason?: 'too_small' | 'no_complete_records';
   /** True when only the bounded tail of a large transcript was extracted. */
   truncated?: boolean;
   linksCreated: number;
@@ -50,33 +50,58 @@ const KIND_TO_NODE_TYPE: Record<ExtractionItemT['kind'], string> = {
   project_update: 'project',
 };
 
+/** Read a bounded window plus one byte to distinguish a record boundary from a partial line. */
+function readTranscript(file: string, min: number, max: number): { text: string; truncated: boolean; tooSmall: boolean } {
+  if (!Number.isSafeInteger(max) || max < 1) throw new Error('maxTranscriptBytes must be a positive integer');
+  const fd = openSync(file, 'r');
+  try {
+    const { size } = fstatSync(fd);
+    if (size < min) return { text: '', truncated: false, tooSmall: true };
+    const truncated = size > max;
+    const start = truncated ? size - max - 1 : 0;
+    const bytes = Buffer.alloc(size - start);
+    let read = 0;
+    while (read < bytes.length) {
+      const n = readSync(fd, bytes, read, bytes.length - read, start + read);
+      if (!n) break;
+      read += n;
+    }
+    let offset = truncated ? 1 : 0;
+    const jsonl = /\.(?:jsonl|ndjson)$/i.test(file);
+    if (jsonl && truncated && bytes[0] !== 10) {
+      const newline = bytes.subarray(0, read).indexOf(10);
+      offset = newline === -1 ? read : newline + 1;
+    }
+    // Avoid a UTF-8 continuation byte at the start of a plain-text window.
+    while (offset < read && (bytes[offset]! & 0xc0) === 0x80) offset++;
+    let text = bytes.toString('utf8', offset, read);
+    if (jsonl) {
+      // A running client may still be writing the last record when the hook fires.
+      text = text.split(/\r?\n/).filter(line => {
+        if (!line.trim()) return false;
+        try { JSON.parse(line); return true; } catch { return false; }
+      }).join('\n');
+    }
+    return { text, truncated, tooSmall: false };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export async function runAutosave(opts: RunAutosaveOpts): Promise<AutosaveReport> {
   const report: AutosaveReport = {
     created: 0, updated: 0, skipped: 0, linksCreated: 0,
     duplicatesInBatch: 0, errors: [],
   };
 
-  const stat = statSync(opts.transcriptPath);
-  const minBytes = opts.minTranscriptBytes ?? 200;
-  const maxBytes = opts.maxTranscriptBytes ?? 200_000;
-  if (stat.size < minBytes) {
+  const { text: transcript, truncated, tooSmall } = readTranscript(
+    opts.transcriptPath, opts.minTranscriptBytes ?? 200, opts.maxTranscriptBytes ?? 200_000,
+  );
+  if (truncated) report.truncated = true;
+  if (!transcript.trim()) {
     report.skipped = 1;
-    report.skipReason = 'too_small';
+    report.skipReason = tooSmall ? 'too_small' : 'no_complete_records';
     return report;
-  }
-  const bytesToRead = Math.min(stat.size, maxBytes);
-  const buffer = Buffer.allocUnsafe(bytesToRead);
-  const fd = openSync(opts.transcriptPath, 'r');
-  try {
-    readSync(fd, buffer, 0, bytesToRead, stat.size - bytesToRead);
-  } finally {
-    closeSync(fd);
-  }
-  let transcript = buffer.toString('utf8');
-  if (stat.size > maxBytes) {
-    report.truncated = true;
-    const firstCompleteLine = transcript.indexOf('\n');
-    if (firstCompleteLine >= 0) transcript = transcript.slice(firstCompleteLine + 1);
   }
   const extraction = opts.extractFn
     ? await opts.extractFn(transcript)
@@ -107,6 +132,7 @@ export async function runAutosave(opts: RunAutosaveOpts): Promise<AutosaveReport
     deduped.push(sorted);
   }
 
+  const attribution = { source_agent: process.env.ENGRAM_AGENT_ID?.trim() || 'autosave' };
   for (const item of deduped) {
     try {
       const nodeType = KIND_TO_NODE_TYPE[item.kind];
@@ -119,10 +145,11 @@ export async function runAutosave(opts: RunAutosaveOpts): Promise<AutosaveReport
         opts.core.stateTree.mutate([{
           op: 'update',
           node_id: existing.id,
+          expected_version: existing.version,
           set: item.properties ?? {},
           summary: item.summary,
           confidence: item.confidence,
-        }]);
+        }], attribution);
         nodeId = existing.id;
         report.updated += 1;
       } else {
@@ -133,7 +160,7 @@ export async function runAutosave(opts: RunAutosaveOpts): Promise<AutosaveReport
           summary: item.summary,
           properties: item.properties ?? {},
           confidence: item.confidence,
-        }]);
+        }], attribution);
         nodeId = results[0]!.node_id;
         report.created += 1;
       }
@@ -153,7 +180,7 @@ export async function runAutosave(opts: RunAutosaveOpts): Promise<AutosaveReport
         });
       }
       if (linkOps.length > 0) {
-        opts.core.stateTree.link(linkOps);
+        opts.core.stateTree.link(linkOps, attribution);
         report.linksCreated += linkOps.length;
       }
     } catch (err) {

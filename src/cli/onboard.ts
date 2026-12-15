@@ -2,8 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
+import { parseEnv } from 'node:util';
+import { ConfigSchema } from '../config/schema.js';
 import { fileURLToPath } from 'node:url';
 import * as p from '@clack/prompts';
+import { installHooks, type HostAi } from './hooks.js';
+import { writeConfigFile } from './write-config.js';
 import { renderBanner } from './banner.js';
 import {
   getInstructionFiles,
@@ -127,34 +131,33 @@ function listStaleShellVars(): string[] {
   return ENGRAM_MANAGED_VARS.filter(k => process.env[k] !== undefined);
 }
 
-function writeEnvFile(dataDir: string, answers: OnboardAnswers): string {
-  const lines = [
-    '# Engram config — source this file or set env vars',
-    `export ENGRAM_DATA_DIR=${quoteShell(dataDir)}`,
-    `export ENGRAM_NAMESPACE=${quoteShell(answers.namespace)}`,
-    `export ENGRAM_EMBEDDING_PROVIDER=${quoteShell(answers.provider)}`,
-  ];
-  if (answers.shellCmd) lines.push(`export ENGRAM_EMBEDDING_CMD=${quoteShell(answers.shellCmd)}`);
-  if (answers.ollamaUrl) lines.push(`export OLLAMA_URL=${quoteShell(answers.ollamaUrl)}`);
-  if (answers.ollamaModel) lines.push(`export OLLAMA_MODEL=${quoteShell(answers.ollamaModel)}`);
-  if (answers.embeddingDimension) lines.push(`export ENGRAM_EMBEDDING_DIMENSION=${answers.embeddingDimension}`);
-  const envPath = path.join(dataDir, 'engram.env');
-  fs.writeFileSync(envPath, lines.join('\n') + '\n', { mode: 0o600 });
-  fs.chmodSync(envPath, 0o600);
+export function writeEnvFile(answers: OnboardAnswers): string {
+  const envPath = path.join(answers.dataDir, 'engram.env');
+  const managed = new Set<string>(ENGRAM_MANAGED_VARS);
+  const label = '# Engram configuration. Loaded as dotenv data. Do not execute as a shell script.';
+  const lines: string[] = [label];
+  if (fs.existsSync(envPath)) {
+    const previous = fs.readFileSync(envPath, 'utf8').trimEnd().split(/\r?\n/);
+    for (const line of previous) {
+      if (line === label || line === '# Engram config — source this file or set env vars') continue;
+      const key = line.match(/^\s*(?:export\s+)?([\w]+)\s*=/)?.[1];
+      if (!key || !managed.has(key)) lines.push(line);
+    }
+  }
+  const pairs = expectedFileEnv(answers);
+  for (const [key, value] of Object.entries(pairs)) {
+    // This is a dotenv file, never a program. Verify the exact value using
+    // the runtime parser, including shell commands and paths with quotes.
+    const line = ["'", '"', ''].map(q => `${key}=${q}${value}${q}`)
+      .find(candidate => parseEnv(candidate)[key] === value);
+    if (!line || /[\r\n]/.test(line)) throw new Error(`Cannot represent ${key} in engram.env`);
+    lines.push(line);
+  }
+  const body = lines.join('\n') + '\n';
+  const parsed = parseEnv(body);
+  if (Object.keys(pairs).some(key => parsed[key] !== pairs[key])) throw new Error(`Invalid env file: ${envPath}`);
+  writeConfigFile(envPath, body);
   return envPath;
-}
-
-function collectEnvPairs(answers: OnboardAnswers): Array<[string, string]> {
-  const pairs: Array<[string, string]> = [
-    ['ENGRAM_DATA_DIR', answers.dataDir],
-    ['ENGRAM_NAMESPACE', answers.namespace],
-    ['ENGRAM_EMBEDDING_PROVIDER', answers.provider],
-  ];
-  if (answers.shellCmd) pairs.push(['ENGRAM_EMBEDDING_CMD', answers.shellCmd]);
-  if (answers.ollamaUrl) pairs.push(['OLLAMA_URL', answers.ollamaUrl]);
-  if (answers.ollamaModel) pairs.push(['OLLAMA_MODEL', answers.ollamaModel]);
-  if (answers.embeddingDimension) pairs.push(['ENGRAM_EMBEDDING_DIMENSION', String(answers.embeddingDimension)]);
-  return pairs;
 }
 
 /**
@@ -164,7 +167,8 @@ function collectEnvPairs(answers: OnboardAnswers): Array<[string, string]> {
  *   - gemini:  gemini mcp add -s user -e K=V <name> <cmd> [args...]   (no `--`, name/cmd are positional)
  */
 function buildMcpAddArgs(client: McpClient, entry: string, answers: OnboardAnswers): string[] {
-  const envPairs = collectEnvPairs(answers);
+  const envPairs = Object.entries(expectedFileEnv(answers));
+  envPairs.push(['ENGRAM_AGENT_ID', client.id]);
   switch (client.id) {
     case 'claude': {
       const args = ['mcp', 'add', 'engram', '--scope', 'user'];
@@ -430,7 +434,7 @@ export async function runOnboard(): Promise<void> {
   const dataDirInput = await p.text({
     message: 'Data directory',
     placeholder: '~/.engram',
-    initialValue: '~/.engram',
+    initialValue: process.env.ENGRAM_DATA_DIR ?? '~/.engram',
     validate: value => {
       if (!value || value.trim().length === 0) return 'Path required';
     },
@@ -441,10 +445,10 @@ export async function runOnboard(): Promise<void> {
   const namespace = await p.text({
     message: 'Namespace (separates memory pools; use "default" unless you know you want multi-tenant)',
     placeholder: 'default',
-    initialValue: 'default',
+    initialValue: process.env.ENGRAM_NAMESPACE ?? 'default',
     validate: value => {
-      if (!/^[a-zA-Z0-9_\-.]+$/.test(value as string)) {
-        return 'Use letters, numbers, dashes, dots, or underscores';
+      if (!value || !ConfigSchema.shape.namespace.safeParse(value).success) {
+        return 'Use 1–64 letters, numbers, dashes, dots, underscores, or colons';
       }
     },
   });
@@ -541,10 +545,9 @@ export async function runOnboard(): Promise<void> {
   );
 
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  fs.chmodSync(dataDir, 0o700);
   p.log.success(`Data directory ready  ${dataDir}`);
 
-  const envPath = writeEnvFile(dataDir, answers);
+  const envPath = writeEnvFile(answers);
   p.log.success(`Env file written      ${envPath}`);
 
   // Post-write conflict check — surface the stale-shell-vars footgun loudly.
@@ -605,7 +608,7 @@ export async function runOnboard(): Promise<void> {
     || (await hasCommand('codex'))
     || (await hasCommand('gemini'));
   if (anyHostAiPresent) {
-    await offerHookInstall(dataDir);
+    await offerHookInstall(dataDir, answers.namespace, entry);
   }
 
   const verifySteps: string[] = [];
@@ -622,6 +625,7 @@ export async function runOnboard(): Promise<void> {
   p.note(
     [
       '1. Verify the install:',
+      `     export ENGRAM_DATA_DIR=${quoteShell(dataDir)}`,
       '     engram doctor',
       '',
       '2. See your memory graph stats:',
@@ -639,7 +643,7 @@ export async function runOnboard(): Promise<void> {
           '3. Register Engram with your MCP client (see Manual MCP install above).',
           '',
         ]),
-      `Settings are auto-loaded from ${envPath} on every CLI run.`,
+      `MCP and hooks use ${envPath}. Set ENGRAM_DATA_DIR in your shell to use it in the CLI.`,
       'Edit that file to change provider, namespace, or other settings later.',
       `(Override at runtime with shell env vars, or set ENGRAM_NO_ENV_FILE=1 to skip auto-load.)`,
       '',
@@ -756,529 +760,6 @@ function quoteIfNeeded(s: string): string {
 
 // ─── Hook installation (Claude Code + Codex + Gemini) ────────────
 
-export type HostAi = 'claude' | 'codex' | 'gemini';
-
-// Hook scripts use execFileSync (not exec) to avoid shell injection.
-// `__ENGRAM_BIN_JSON__` is replaced at install time with an encoded path so the
-// hook works under the host AI's environment, which may not inherit the
-// user's PATH (e.g. when launched from a GUI).
-//
-// `__HOST_AI_JSON__` is replaced with 'claude' | 'codex' | 'gemini' so the
-// autosave/context subprocess knows which host AI CLI should service the
-// LLM call (via ENGRAM_HOST_AI env var).
-//
-const SESSION_START_HOOK = `#!/usr/bin/env node
-// Engram SessionStart hook — injects "where we left off" project context.
-import { execFileSync } from 'node:child_process';
-import { basename } from 'node:path';
-
-const ENGRAM_BIN = __ENGRAM_BIN_JSON__;
-const ENGRAM_HOST_AI = __HOST_AI_JSON__;
-const project = basename(process.cwd());
-try {
-  // engram CLI emits the hook JSON itself when --hook-format is set.
-  // It exits 0 silently when no context is found, so the hook injects nothing.
-  const out = execFileSync(
-    ENGRAM_BIN,
-    ['context', project, '--hook-format', 'SessionStart',
-      '--strategy', 'graph', '--max-tokens', '1000'],
-    {
-      encoding: 'utf8', timeout: 8000, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ENGRAM_HOST_AI },
-    },
-  );
-  if (out) process.stdout.write(out);
-} catch { /* silent — don't block session start */ }
-`;
-
-const PROMPT_INJECT_HOOK = `#!/usr/bin/env node
-// Engram UserPromptSubmit hook — fetches relevant memories for the user's
-// prompt and injects them as additionalContext for THIS turn only.
-import { execFileSync } from 'node:child_process';
-
-const ENGRAM_BIN = __ENGRAM_BIN_JSON__;
-const ENGRAM_HOST_AI = __HOST_AI_JSON__;
-
-let payload = '';
-for await (const chunk of process.stdin) payload += chunk;
-
-let prompt = '';
-try {
-  const obj = JSON.parse(payload);
-  prompt = (obj && typeof obj.prompt === 'string') ? obj.prompt : '';
-} catch { /* malformed stdin — skip silently */ }
-
-if (!prompt.trim()) process.exit(0);
-
-try {
-  const out = execFileSync(
-    ENGRAM_BIN,
-    ['context', prompt, '--hook-format', 'UserPromptSubmit',
-      '--strategy', 'hybrid', '--max-tokens', '1500'],
-    {
-      encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ENGRAM_HOST_AI },
-    },
-  );
-  if (out) process.stdout.write(out);
-} catch { /* engram down or no context — skip silently */ }
-`;
-
-const SESSION_END_AUTOSAVE_HOOK = `#!/usr/bin/env node
-// Engram SessionEnd hook — runs when a session ends. Reads the transcript
-// and extracts substance to save persistently via the host AI's light model.
-//
-// Guards (periphery-06):
-//   1. Re-entrancy: skips immediately if ENGRAM_AUTOSAVE_RUNNING=1 (prevents
-//      recursive hook firing when autosave itself spawns claude/codex/gemini CLI).
-//   2. Per-transcript dedup/debounce: skips if the exact same transcript file
-//      (same size + mtimeMs) was already autosaved or is currently running.
-import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
-const ENGRAM_BIN = __ENGRAM_BIN_JSON__;
-const ENGRAM_HOST_AI = __HOST_AI_JSON__;
-
-// Guard 1: prevent recursive firing when autosave invokes the host CLI
-if (process.env['ENGRAM_AUTOSAVE_RUNNING'] === '1') {
-  process.exit(0);
-}
-
-let payload = '';
-for await (const chunk of process.stdin) payload += chunk;
-
-let transcriptPath = '';
-try {
-  const obj = JSON.parse(payload);
-  transcriptPath =
-    (obj && typeof obj.transcript_path === 'string') ? obj.transcript_path : '';
-} catch { /* malformed stdin — skip silently */ }
-
-if (!transcriptPath) {
-  process.exit(0);
-}
-
-// Guard 2: deduplicate repeated triggers on an unchanged transcript file
-try {
-  const st = fs.statSync(transcriptPath);
-  const stampDir = path.join(os.tmpdir(), 'engram-autosave-stamps');
-  fs.mkdirSync(stampDir, { recursive: true });
-  const key = createHash('sha256').update(path.resolve(transcriptPath)).digest('hex').slice(0, 24);
-  const stampFile = path.join(stampDir, key + '.json');
-  const sig = st.size + ':' + Math.floor(st.mtimeMs);
-  if (fs.existsSync(stampFile)) {
-    try {
-      const prev = JSON.parse(fs.readFileSync(stampFile, 'utf8'));
-      if (prev && prev.sig === sig && Date.now() - (prev.ts || 0) < 3_600_000) {
-        process.exit(0);
-      }
-    } catch { /* ignore corrupt stamp */ }
-  }
-  fs.writeFileSync(stampFile, JSON.stringify({ sig, ts: Date.now() }));
-} catch {
-  // Missing/unstatable transcript path — let \`engram autosave\` handle cleanly
-}
-
-// Spawn detached so the hook returns immediately and the user isn't
-// blocked waiting on the LLM extraction call. Stderr inherits so any
-// auth/parse failure is visible in the user's terminal.
-// --max-bytes 200000 (~50k tokens) caps long-session cost at ~$0.05/run.
-const child = spawn(ENGRAM_BIN,
-  ['autosave', transcriptPath, '--min-bytes', '500', '--max-bytes', '200000'],
-  {
-    detached: true, stdio: ['ignore', 'ignore', 'inherit'],
-    env: { ...process.env, ENGRAM_HOST_AI, ENGRAM_AUTOSAVE_RUNNING: '1' },
-  },
-);
-// Without this, a missing/renamed engram binary throws an unhandled
-// 'error' event that crashes the hook process.
-child.on('error', () => { /* engram missing or unspawnable — skip silently */ });
-child.unref();
-process.exit(0);
-`;
-
-/**
- * Resolve the engram CLI to an absolute path. Falls back to bare 'engram' if
- * `which` fails (best effort — onboard surfaces a warning when this happens).
- */
-function resolveEngramBin(): { bin: string; resolved: boolean } {
-  try {
-    // execFileSync with the actual `which` binary (not exec/shell) — input is
-    // a constant literal, no injection surface.
-    const out = execFileSync('which', ['engram'], { encoding: 'utf8' }).trim();
-    if (out && fs.existsSync(out)) return { bin: out, resolved: true };
-  } catch { /* not on PATH at install time */ }
-  return { bin: 'engram', resolved: false };
-}
-
-function renderTemplate(tpl: string, engramBin: string, hostAi: HostAi): string {
-  return tpl
-    .replaceAll('__ENGRAM_BIN_JSON__', () => JSON.stringify(engramBin))
-    .replaceAll('__HOST_AI_JSON__', () => JSON.stringify(hostAi));
-}
-
-const ENGRAM_HOOK_SCRIPT_NAMES = [
-  'session-start.mjs',
-  'prompt-inject.mjs',
-  'prompt-nudge.mjs',
-  'session-end-autosave.mjs',
-  'stop-autosave.mjs',
-] as const;
-
-function isEngramHookCommand(command: string): boolean {
-  const normalized = command.replaceAll('\\', '/');
-  return normalized.includes('/hooks/')
-    && ENGRAM_HOOK_SCRIPT_NAMES.some(name => normalized.includes(name));
-}
-
-/**
- * Exposed for integration tests and install paths. Render hook scripts
- * parameterized for a given host AI.
- */
-export function getHookTemplates(
-  { engramBin, hostAi }: { engramBin: string; hostAi: HostAi } = { engramBin: 'engram', hostAi: 'claude' },
-) {
-  return {
-    sessionStart: renderTemplate(SESSION_START_HOOK, engramBin, hostAi),
-    promptInject: renderTemplate(PROMPT_INJECT_HOOK, engramBin, hostAi),
-    sessionEndAutosave: renderTemplate(SESSION_END_AUTOSAVE_HOOK, engramBin, hostAi),
-  } as const;
-}
-
-async function installClaudeHooks(dataDir: string, engramBin: string): Promise<void> {
-  const tpl = getHookTemplates({ engramBin, hostAi: 'claude' });
-
-  const hooksDir = path.join(dataDir, 'hooks');
-  fs.mkdirSync(hooksDir, { recursive: true });
-
-  // Cleanup orphaned Phase 1 hook (replaced by prompt-inject.mjs).
-  const orphaned = path.join(hooksDir, 'prompt-nudge.mjs');
-  if (fs.existsSync(orphaned)) fs.rmSync(orphaned);
-
-  // Write hook scripts
-  const sessionStartPath = path.join(hooksDir, 'session-start.mjs');
-  fs.writeFileSync(sessionStartPath, tpl.sessionStart, { mode: 0o755 });
-
-  const promptInjectPath = path.join(hooksDir, 'prompt-inject.mjs');
-  fs.writeFileSync(promptInjectPath, tpl.promptInject, { mode: 0o755 });
-
-  const sessionEndAutosavePath = path.join(hooksDir, 'session-end-autosave.mjs');
-  const legacyStopPath = path.join(hooksDir, 'stop-autosave.mjs');
-  if (fs.existsSync(legacyStopPath)) fs.rmSync(legacyStopPath);
-  fs.writeFileSync(sessionEndAutosavePath, tpl.sessionEndAutosave, { mode: 0o755 });
-
-  p.log.success(`Claude hook scripts written to ${hooksDir}`);
-
-  // Merge into ~/.claude/settings.json
-  const settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
-  let settings: Record<string, unknown> = {};
-  if (fs.existsSync(settingsPath)) {
-    try {
-      settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-    } catch {
-      p.log.warn(`Could not parse ${settingsPath} — skipping hook install. Fix JSON and re-run.`);
-      return;
-    }
-  }
-
-  const hooks = (settings['hooks'] ?? {}) as Record<string, unknown[]>;
-
-  // Remove managed Engram hooks from any previous data directory.
-  function stripEngramHooks(event: string): void {
-    if (!Array.isArray(hooks[event])) return;
-    hooks[event] = (hooks[event] as Array<Record<string, unknown>>).filter(h => {
-      const cmds = (h['hooks'] as Array<Record<string, unknown>>) ?? [];
-      return !cmds.some(c => {
-        if (typeof c['command'] !== 'string') return false;
-        return isEngramHookCommand(c['command'] as string);
-      });
-    });
-  }
-
-  function mergeHookEntry(event: string, newEntry: Record<string, unknown>): void {
-    if (!Array.isArray(hooks[event])) hooks[event] = [];
-    stripEngramHooks(event);
-    (hooks[event] as unknown[]).push(newEntry);
-  }
-
-  mergeHookEntry('SessionStart', {
-    hooks: [{
-      type: 'command',
-      command: `node ${JSON.stringify(sessionStartPath)}`,
-      timeout: 10,
-      statusMessage: 'Loading engram memory…',
-    }],
-  });
-
-  mergeHookEntry('UserPromptSubmit', {
-    hooks: [{
-      type: 'command',
-      command: `node ${JSON.stringify(promptInjectPath)}`,
-      timeout: 5,
-      async: true,
-    }],
-  });
-
-  // periphery-06: use Claude Code's `SessionEnd` (fires once when session exits),
-  // NOT `Stop` (which fires on every assistant turn!). Clean up any legacy `Stop` entry.
-  stripEngramHooks('Stop');
-  if (Array.isArray(hooks['Stop']) && hooks['Stop'].length === 0) {
-    delete hooks['Stop'];
-  }
-  mergeHookEntry('SessionEnd', {
-    hooks: [{
-      type: 'command',
-      command: `node ${JSON.stringify(sessionEndAutosavePath)}`,
-      timeout: 30,
-    }],
-  });
-
-  settings['hooks'] = hooks;
-  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-
-  p.log.success('Claude Code hooks installed  (SessionStart + UserPromptSubmit + SessionEnd)');
-  p.log.info('SessionStart     → injects "where we left off" project context');
-  p.log.info('UserPromptSubmit → fetches relevant memories for each prompt');
-  p.log.info('SessionEnd       → autosaves substance once when the session ends');
-}
-
-async function installCodexHooks(dataDir: string, engramBin: string): Promise<void> {
-  const tpl = getHookTemplates({ engramBin, hostAi: 'codex' });
-  const hooksDir = path.join(dataDir, 'hooks', 'codex');
-  fs.mkdirSync(hooksDir, { recursive: true });
-
-  // Per-host-AI hook scripts — avoid collision with claude's variant which
-  // lives one directory up in ~/.engram/hooks/.
-  const sessionStartPath = path.join(hooksDir, 'session-start.mjs');
-  const promptInjectPath = path.join(hooksDir, 'prompt-inject.mjs');
-  const sessionEndAutosavePath = path.join(hooksDir, 'session-end-autosave.mjs');
-  const legacyStopPath = path.join(hooksDir, 'stop-autosave.mjs');
-  if (fs.existsSync(legacyStopPath)) fs.rmSync(legacyStopPath);
-  fs.writeFileSync(sessionStartPath, tpl.sessionStart, { mode: 0o755 });
-  fs.writeFileSync(promptInjectPath, tpl.promptInject, { mode: 0o755 });
-  fs.writeFileSync(sessionEndAutosavePath, tpl.sessionEndAutosave, { mode: 0o755 });
-
-  p.log.success(`Codex hook scripts written to ${hooksDir}`);
-
-  // ~/.codex/hooks.json — separate file, same schema as Claude's settings.json
-  const hooksJsonPath = path.join(os.homedir(), '.codex', 'hooks.json');
-  fs.mkdirSync(path.dirname(hooksJsonPath), { recursive: true });
-  let hooksConfig: Record<string, unknown> = {};
-  if (fs.existsSync(hooksJsonPath)) {
-    try {
-      hooksConfig = JSON.parse(fs.readFileSync(hooksJsonPath, 'utf8'));
-    } catch {
-      p.log.warn(`Could not parse ${hooksJsonPath} — skipping Codex hook install.`);
-      return;
-    }
-  }
-
-  const events = (hooksConfig['hooks'] ?? {}) as Record<string, unknown[]>;
-  const mergeEvent = (name: string, entry: Record<string, unknown>): void => {
-    if (!Array.isArray(events[name])) events[name] = [];
-    events[name] = (events[name] as Array<Record<string, unknown>>).filter(e => {
-      const hs = (e['hooks'] as Array<Record<string, unknown>>) ?? [];
-      return !hs.some(h => {
-        const cmd = typeof h['command'] === 'string' ? (h['command'] as string) : '';
-        return isEngramHookCommand(cmd);
-      });
-    });
-    (events[name] as unknown[]).push(entry);
-  };
-
-  // Codex config `timeout` is in SECONDS (per codex hooks docs).
-  mergeEvent('SessionStart', {
-    matcher: '',
-    hooks: [{ type: 'command', command: `node ${JSON.stringify(sessionStartPath)}`, timeout: 10 }],
-  });
-  mergeEvent('UserPromptSubmit', {
-    matcher: '',
-    hooks: [{ type: 'command', command: `node ${JSON.stringify(promptInjectPath)}`, timeout: 5 }],
-  });
-  // Remove the v3.0 per-turn autosave before installing the session-level hook.
-  if (Array.isArray(events['Stop'])) {
-    events['Stop'] = (events['Stop'] as Array<Record<string, unknown>>).filter(e => {
-      const hs = (e['hooks'] as Array<Record<string, unknown>>) ?? [];
-      return !hs.some(h => {
-        const cmd = typeof h['command'] === 'string' ? h['command'] : '';
-        return isEngramHookCommand(cmd);
-      });
-    });
-    if (events['Stop'].length === 0) delete events['Stop'];
-  }
-  mergeEvent('SessionEnd', {
-    matcher: '',
-    hooks: [{ type: 'command', command: `node ${JSON.stringify(sessionEndAutosavePath)}`, timeout: 30 }],
-  });
-
-  hooksConfig['hooks'] = events;
-  fs.writeFileSync(hooksJsonPath, JSON.stringify(hooksConfig, null, 2));
-
-  // Enable the hooks feature flag in config.toml.
-  enableCodexHooksFlag();
-
-  p.log.success('Codex hooks installed  (SessionStart + UserPromptSubmit + SessionEnd)');
-}
-
-/**
- * Pure function exposed for testing: take a `config.toml` content string,
- * return the same string with `hooks = true` ensured under a
- * `[features]` section.
- *
- * Line-based rather than regex-based to avoid the traps the prior version hit:
- * - commented-out `# hooks = true` no longer short-circuits us
- * - commented-out `# [features]` no longer suppresses section detection
- * - explicit `hooks = false` gets flipped to `true` rather than ignored
- * - deprecated `codex_hooks = true` gets migrated away to avoid Codex warnings
- * - CRLF and mixed line endings preserved
- *
- * We don't pull a full TOML parser in just for this — the grammar we touch
- * is trivial (one key under one section header), so line scanning is enough.
- * If future features need deeper TOML editing, swap for a real parser then.
- *
- * @returns `{ toml, changed }` — `changed:false` when the file already has the flag on.
- */
-export function patchCodexHooksFlag(raw: string): { toml: string; changed: boolean } {
-  // Preserve the original line ending style.
-  const eol = /\r\n/.test(raw) ? '\r\n' : '\n';
-  const lines = raw.split(/\r?\n/);
-
-  const isActive = (line: string) => !/^\s*#/.test(line);
-  const isSectionHeader = (line: string) => /^\s*\[[^\]]+\]\s*$/.test(line);
-  const isFeaturesHeader = (line: string) =>
-    isActive(line) && /^\s*\[features\]\s*$/.test(line);
-
-  const featuresIdx = lines.findIndex(isFeaturesHeader);
-
-  if (featuresIdx >= 0) {
-    let hooksIdx = -1;
-    const deprecatedIdxs: number[] = [];
-
-    for (let i = featuresIdx + 1; i < lines.length; i += 1) {
-      const line = lines[i] ?? '';
-      if (isActive(line) && isSectionHeader(line)) break;
-      if (!isActive(line)) continue;
-      if (/^\s*hooks\s*=/.test(line)) hooksIdx = i;
-      if (/^\s*codex_hooks\s*=/.test(line)) deprecatedIdxs.push(i);
-    }
-
-    if (hooksIdx >= 0) {
-      const line = lines[hooksIdx] ?? '';
-      if (!/^\s*hooks\s*=\s*true\s*(#.*)?$/.test(line)) {
-        lines[hooksIdx] = line.replace(/hooks\s*=\s*\S+/, 'hooks = true');
-      }
-      for (const idx of [...deprecatedIdxs].reverse()) lines.splice(idx, 1);
-    } else if (deprecatedIdxs.length > 0) {
-      const [firstDeprecatedIdx, ...duplicateDeprecatedIdxs] = deprecatedIdxs;
-      const line = lines[firstDeprecatedIdx] ?? '';
-      lines[firstDeprecatedIdx] = line.replace(/codex_hooks\s*=\s*\S+/, 'hooks = true');
-      for (const idx of [...duplicateDeprecatedIdxs].reverse()) lines.splice(idx, 1);
-    } else {
-      lines.splice(featuresIdx + 1, 0, 'hooks = true');
-    }
-  } else {
-    if (lines.length === 1 && lines[0] === '') {
-      lines.splice(0, 1, '[features]', 'hooks = true');
-    } else {
-      if (lines.length > 0 && lines[lines.length - 1] !== '') lines.push('');
-      lines.push('[features]', 'hooks = true');
-    }
-  }
-
-  const out = lines.join(eol);
-  const toml = out.endsWith(eol) ? out : out + eol;
-  return {
-    toml,
-    changed: toml !== raw,
-  };
-}
-
-function enableCodexHooksFlag(): void {
-  const configPath = path.join(os.homedir(), '.codex', 'config.toml');
-  const raw = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : '';
-  const { toml, changed } = patchCodexHooksFlag(raw);
-  if (!changed) return;
-  fs.writeFileSync(configPath, toml);
-  p.log.info('Enabled hooks feature flag in ~/.codex/config.toml');
-}
-
-async function installGeminiHooks(dataDir: string, engramBin: string): Promise<void> {
-  const tpl = getHookTemplates({ engramBin, hostAi: 'gemini' });
-  const hooksDir = path.join(dataDir, 'hooks', 'gemini');
-  fs.mkdirSync(hooksDir, { recursive: true });
-
-  // Gemini v1: only SessionStart + SessionEnd autosave. There's no
-  // UserPromptSubmit equivalent — BeforeAgent fires at the right moment
-  // but its stdin doesn't include `prompt`, so prompt-inject.mjs can't
-  // work as-is. Per-turn injection on Gemini is a v2 follow-up (it'd need
-  // transcript-tail parsing).
-  const sessionStartPath = path.join(hooksDir, 'session-start.mjs');
-  const sessionEndPath = path.join(hooksDir, 'session-end-autosave.mjs');
-  fs.writeFileSync(sessionStartPath, tpl.sessionStart, { mode: 0o755 });
-  fs.writeFileSync(sessionEndPath, tpl.sessionEndAutosave, { mode: 0o755 });
-
-  p.log.success(`Gemini hook scripts written to ${hooksDir}`);
-
-  // Gemini uses the same settings.json as MCP, under 'hooks' key.
-  const settingsPath = path.join(os.homedir(), '.gemini', 'settings.json');
-  fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-  let settings: Record<string, unknown> = {};
-  if (fs.existsSync(settingsPath)) {
-    try {
-      settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-    } catch {
-      p.log.warn(`Could not parse ${settingsPath} — skipping Gemini hook install.`);
-      return;
-    }
-  }
-  const events = (settings['hooks'] ?? {}) as Record<string, unknown[]>;
-  const mergeEvent = (name: string, entry: Record<string, unknown>): void => {
-    if (!Array.isArray(events[name])) events[name] = [];
-    events[name] = (events[name] as Array<Record<string, unknown>>).filter(e => {
-      const hs = (e['hooks'] as Array<Record<string, unknown>>) ?? [];
-      return !hs.some(h => {
-        const cmd = typeof h['command'] === 'string' ? (h['command'] as string) : '';
-        return isEngramHookCommand(cmd);
-      });
-    });
-    (events[name] as unknown[]).push(entry);
-  };
-
-  // Gemini config `timeout` is in MILLISECONDS (per gemini hooks docs).
-  // The session-end autosave template reads `transcript_path` from stdin;
-  // we ASSUME Gemini's SessionEnd stdin includes that field per its hooks
-  // contract. If it doesn't, autosave will silently no-op (early exit path).
-  // TODO: verify against a real SessionEnd payload and add transcript-tail
-  // fallback if the field name differs.
-  mergeEvent('SessionStart', {
-    matcher: '',
-    hooks: [{
-      name: 'engram-session-start',
-      type: 'command',
-      command: `node ${JSON.stringify(sessionStartPath)}`,
-      timeout: 10000,
-    }],
-  });
-  mergeEvent('SessionEnd', {
-    matcher: '',
-    hooks: [{
-      name: 'engram-session-end-autosave',
-      type: 'command',
-      command: `node ${JSON.stringify(sessionEndPath)}`,
-      timeout: 30000,
-    }],
-  });
-
-  settings['hooks'] = events;
-  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
-
-  p.log.success('Gemini hooks installed  (SessionStart + SessionEnd autosave)');
-  p.log.info('Note: per-turn memory injection not yet supported on Gemini (TODO).');
-}
-
 function hasCliSync(name: string): boolean {
   try {
     execFileSync(process.platform === 'win32' ? 'where' : 'which', [name], {
@@ -1290,7 +771,7 @@ function hasCliSync(name: string): boolean {
   }
 }
 
-async function offerHookInstall(dataDir: string): Promise<void> {
+async function offerHookInstall(dataDir: string, namespace: string, engramBin: string): Promise<void> {
   const wantHooks = await p.confirm({
     message: 'Install auto-capture hooks for your AI CLIs?  (per-turn memory injection + post-session autosave)',
     initialValue: true,
@@ -1298,23 +779,7 @@ async function offerHookInstall(dataDir: string): Promise<void> {
   ensureNotCancelled(wantHooks);
   if (!wantHooks) return;
 
-  // Resolve engram binary to an absolute path so the hooks survive PATH
-  // differences between the user's shell and the host AI's hook environment.
-  const { bin: engramBin, resolved } = resolveEngramBin();
-  if (!resolved) {
-    p.log.warn(
-      `Could not resolve absolute path for 'engram' via PATH lookup. ` +
-      `Hooks will use bare 'engram' — they'll only work if the host AI's ` +
-      `hook environment includes a directory containing the engram binary.`,
-    );
-  }
-
-  type HookTarget = { id: HostAi; name: string; install: () => Promise<void> };
-  const available: HookTarget[] = [];
-  if (hasCliSync('claude')) available.push({ id: 'claude', name: 'Claude Code', install: () => installClaudeHooks(dataDir, engramBin) });
-  if (hasCliSync('codex'))  available.push({ id: 'codex',  name: 'Codex CLI',   install: () => installCodexHooks(dataDir, engramBin) });
-  if (hasCliSync('gemini')) available.push({ id: 'gemini', name: 'Gemini CLI',  install: () => installGeminiHooks(dataDir, engramBin) });
-
+  const available = MCP_CLIENTS.filter(client => hasCliSync(client.binary));
   if (available.length === 0) {
     p.log.warn('None of claude/codex/gemini CLIs detected on PATH. Skipping hook install.');
     return;
@@ -1324,13 +789,19 @@ async function offerHookInstall(dataDir: string): Promise<void> {
     message: 'Install hooks for which CLIs?  (space to toggle, enter to confirm)',
     required: false,
     initialValues: available.map(a => a.id),
-    options: available.map(a => ({ value: a.id, label: a.name })),
+    options: available.map(a => ({ value: a.id, label: a.label })),
   });
   ensureNotCancelled(picks);
 
   const picked = picks as HostAi[];
   for (const a of available) {
-    if (picked.includes(a.id)) await a.install();
+    if (!picked.includes(a.id)) continue;
+    try {
+      installHooks({ hostAi: a.id, engramBin, dataDir, namespace });
+      p.log.success(`${a.label} hooks installed for ${namespace} in ${dataDir}`);
+    } catch (err) {
+      p.log.error(`Failed to install ${a.label} hooks: ${(err as Error).message}`);
+    }
   }
 
   // Auth preflight: the autosave hook calls `engram autosave` which

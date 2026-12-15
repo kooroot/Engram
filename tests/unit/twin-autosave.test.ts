@@ -815,6 +815,34 @@ describe('runAutosave', () => {
     expect(report.created).toBe(0);
   });
 
+  for (const end of ['', '\n']) {
+    it('never submits a single oversized JSONL record, including at EOF ' + JSON.stringify(end), async () => {
+      const file = transcriptPath + '.jsonl';
+      fs.writeFileSync(file, JSON.stringify({ message: '한'.repeat(75_000) }) + end);
+      const report = await runAutosave({
+        core: engram, transcriptPath: file, provider: 'anthropic',
+        extractFn: async () => { throw new Error('partial input must never reach the provider'); },
+      });
+      expect(report.skipReason).toBe('no_complete_records');
+      expect(report.truncated).toBe(true);
+    });
+  }
+
+  it('keeps whole UTF-8 records at the exact byte boundary and drops trailing partial JSON', async () => {
+    const file = transcriptPath + '.jsonl';
+    const record = JSON.stringify({ message: '정상 레코드' });
+    const tail = record + '\n{"partial"';
+    fs.writeFileSync(file, JSON.stringify({ message: 'old'.repeat(100) }) + '\n' + tail);
+    let seen = '';
+    const report = await runAutosave({
+      core: engram, transcriptPath: file, provider: 'anthropic',
+      maxTranscriptBytes: Buffer.byteLength(tail), minTranscriptBytes: 1,
+      extractFn: async text => { seen = text; return { items: [] }; },
+    });
+    expect(report.skipped).toBe(0);
+    expect(seen.trim()).toBe(record);
+  });
+
   it('returns zero counts when extraction is empty', async () => {
     fs.writeFileSync(transcriptPath, 'A'.repeat(500));
     const report = await runAutosave({

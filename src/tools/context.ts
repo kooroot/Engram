@@ -6,6 +6,7 @@ import {
   type PolicyHookService,
 } from '../policy/index.js';
 import { normalizeReadScopes } from '../engine/scopes.js';
+import { VersionConflictError } from '../db/state-tree.js';
 import { IdempotencyConflictError } from '../db/idempotency.js';
 
 export const NAMESPACE_REGEX = /^[a-zA-Z0-9_\-.:]+$/;
@@ -68,11 +69,8 @@ export function resolveReadScopes(
     assertValidNamespace(input.namespace);
     return { scopes: [input.namespace], caller };
   }
-  if (caller.readScopes.length > 0) {
-    return { scopes: normalizeReadScopes(ctx.core.config.namespace, caller.readScopes), caller };
-  }
-  const fallback = caller.defaultNamespace ?? ctx.core.config.namespace;
-  return { scopes: [fallback], caller };
+  // Grants are a ceiling. Only an explicit read_scopes request may fan out.
+  return { scopes: [assertValidNamespace(caller.defaultNamespace ?? ctx.core.config.namespace)], caller };
 }
 
 export function formatToolError(err: unknown): {
@@ -92,7 +90,7 @@ export function formatToolError(err: unknown): {
       isError: true,
     };
   }
-  if (err instanceof IdempotencyConflictError) {
+  if (err instanceof IdempotencyConflictError || err instanceof VersionConflictError) {
     return {
       content: [{
         type: 'text' as const,

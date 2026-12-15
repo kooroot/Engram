@@ -1,5 +1,5 @@
 import type { EngramCore } from '../service.js';
-import { authorizeCaller, type CallerContext, type PolicyHookService } from '../policy/index.js';
+import { authorizeCaller, scopeAllowed, type CallerContext, type PolicyHookService } from '../policy/index.js';
 import type { Context } from 'hono';
 
 export type AppEnv = {
@@ -16,8 +16,8 @@ export function safeInt(val: string | undefined, fallback: number): number {
 }
 
 /** M3: robustly parse env var as positive number with fallback */
-export function envInt(name: string, fallback: number): number {
-  return safeInt(process.env[name], fallback);
+export function envInt(name: string, fallback: number, env = process.env): number {
+  return safeInt(env[name], fallback);
 }
 
 export function validateNamespace(ns: string): boolean {
@@ -30,8 +30,22 @@ function parseAllowlist(raw: string | undefined): Set<string> | null {
   return list.length > 0 ? new Set(list) : null;
 }
 
-export function createRouteContext(defaultCore: EngramCore, policy: PolicyHookService, allowPerRequest: boolean) {
-  const namespaceAllowlist = parseAllowlist(process.env['ENGRAM_NAMESPACE_ALLOWLIST']);
+export function createRouteContext(defaultCore: EngramCore, policy: PolicyHookService, allowPerRequest: boolean, env = process.env) {
+  const namespaceAllowlist = parseAllowlist(env['ENGRAM_NAMESPACE_ALLOWLIST']);
+  namespaceAllowlist?.add(defaultCore.config.namespace);
+  const allowed = namespaceAllowlist ? [...namespaceAllowlist] : null;
+  if (allowed?.some(ns => !validateNamespace(ns))) throw new Error('Invalid namespace in ENGRAM_NAMESPACE_ALLOWLIST');
+
+  // Apply the same deployment boundary to MCP, REST and explicit read_scopes.
+  // Intersecting with each grant keeps a read-only credential read-only.
+  function restrictCaller(caller: CallerContext): CallerContext {
+    if (!allowed) return caller;
+    return {
+      ...caller,
+      readScopes: allowed.filter(ns => scopeAllowed(caller.readScopes, ns)),
+      writeScopes: allowed.filter(ns => scopeAllowed(caller.writeScopes, ns)),
+    };
+  }
 
   function getScopedCore(ns: string): EngramCore {
     if (!ns || ns === defaultCore.config.namespace) return defaultCore;
@@ -64,10 +78,10 @@ export function createRouteContext(defaultCore: EngramCore, policy: PolicyHookSe
   }
 
   return {
-    defaultCore, policy, getScopedCore, resolveCore, authorizeReadNamespace,
-    maxContextBytes: envInt('ENGRAM_CONTEXT_MAX_BYTES', 64_000),
-    maxMutateBytes: envInt('ENGRAM_MUTATE_MAX_BYTES', 512_000),
-    maxImportBytes: envInt('ENGRAM_IMPORT_MAX_BYTES', 16 * 1024 * 1024),
+    defaultCore, policy, getScopedCore, resolveCore, authorizeReadNamespace, restrictCaller,
+    maxContextBytes: envInt('ENGRAM_CONTEXT_MAX_BYTES', 64_000, env),
+    maxMutateBytes: envInt('ENGRAM_MUTATE_MAX_BYTES', 512_000, env),
+    maxImportBytes: envInt('ENGRAM_IMPORT_MAX_BYTES', 16 * 1024 * 1024, env),
   };
 }
 

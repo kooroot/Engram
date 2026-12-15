@@ -1,3 +1,4 @@
+import { MAIN_MIGRATIONS, VEC_MIGRATIONS } from '../db/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -12,7 +13,8 @@ import { getInstructionStatuses } from './agent-instructions.js';
 
 import { runtime, RUNTIME_REQUIREMENTS } from '../version.js';
 import { openDatabase, getSqliteDriverInfo } from '../db/driver.js';
-import { EventLog } from '../db/event-log.js';
+import { verifyJournal } from '../db/event-integrity.js';
+import { managedHookPath } from './hooks.js';
 import { loadTokensFile, resolveTokensFilePath } from '../auth/tokens.js';
 import { isPublicNonLoopbackUrl } from '../auth/oauth.js';
 
@@ -211,7 +213,7 @@ function checkDataDir(dataDir: string): CheckResult {
       status: exposed ? 'warn' : 'ok',
       label: 'data directory',
       detail: `${dataDir} (writable, mode ${(stat.mode & 0o777).toString(8)})`,
-      ...(exposed ? { fix: `chmod 700 ${dataDir}` } : {}),
+      ...(exposed ? { fix: 'Use a private directory for Engram data. Leave shared directory permissions intact.' } : {}),
     };
   } catch {
     return {
@@ -272,7 +274,7 @@ async function checkEmbeddingProvider(): Promise<CheckResult> {
   }
 }
 
-function checkMemoryHealth(dataDir: string, namespace: string, dbFilename: string): CheckResult {
+export function checkMemoryHealth({ dataDir, dbFilename, vecDbFilename }: ReturnType<typeof loadConfig>): CheckResult {
   const mainDb = path.join(dataDir, dbFilename);
   if (!fs.existsSync(mainDb)) {
     return { status: 'ok', label: 'memory health', detail: 'no DB yet (will initialize on first use)' };
@@ -318,35 +320,43 @@ function checkMemoryHealth(dataDir: string, namespace: string, dbFilename: strin
       };
     }
 
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    const migrationsDir = path.resolve(here, '..', 'db', 'migrations');
-    const known = new Set(fs.readdirSync(migrationsDir).filter(name => name.endsWith('.sql')));
-    const applied = new Set(
-      (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>).map(row => row.name)
-    );
-    const unknown = [...applied].filter(name => !known.has(name));
-    const pending = [...known].filter(name => !applied.has(name));
-    if (unknown.length || pending.length) {
-      return {
-        status: 'fail', label: 'memory health',
-        detail: `migration mismatch (unknown=${unknown.join(',') || 'none'}, pending=${pending.join(',') || 'none'})`,
-        fix: 'Use the Engram binary that owns this database schema.',
-      };
+    const vecPath = path.join(dataDir, vecDbFilename);
+    const vec = fs.existsSync(vecPath) ? openDatabase(vecPath, { readonly: true }) : null;
+    try {
+      for (const [label, conn, known] of [['main', db, MAIN_MIGRATIONS], ['vector', vec, VEC_MIGRATIONS]] as const) {
+        if (!conn) continue;
+        if (conn === vec && (conn.prepare('PRAGMA quick_check').get() as { quick_check: string })?.quick_check !== 'ok') {
+          return { status: 'fail', label: 'memory health', detail: 'Vector database SQLite quick_check failed' };
+        }
+        const applied = new Set((conn.prepare('SELECT name FROM _migrations').all() as { name: string }[]).map(r => r.name));
+        const unknown = [...applied].filter(name => !(known as readonly string[]).includes(name));
+        const pending = known.filter(name => !applied.has(name));
+        if (unknown.length || pending.length) {
+          return {
+            status: 'fail', label: 'memory health',
+            detail: `${label} migration mismatch (unknown=${unknown.join(',') || 'none'}, pending=${pending.join(',') || 'none'})`,
+            fix: 'Use the Engram binary that owns this database schema.',
+          };
+        }
+      }
+    } finally {
+      vec?.close();
     }
 
-    const eventNamespaces = (db.prepare('SELECT DISTINCT namespace FROM events').all() as Array<{ namespace: string }>)
-      .map(row => row.namespace);
-    if (eventNamespaces.length === 0) eventNamespaces.push(namespace);
-    for (const eventNamespace of eventNamespaces) {
-      const chain = new EventLog(db, eventNamespace).verifyIntegrity();
-      if (!chain.valid) {
-        return {
-          status: 'warn',
-          label: 'memory health',
-          detail: `event checksum chain mismatch at event #${chain.brokenAt} (namespace=${eventNamespace})`,
-          fix: 'Inspect recent imports/edits or verify backups.',
-        };
-      }
+    const chain = verifyJournal(db);
+    if (!chain.valid) {
+      return {
+        status: 'fail', label: 'memory health',
+        detail: `event checksum chain mismatch through event #${chain.brokenAt} (namespace=${chain.namespace})`,
+        fix: 'Inspect recent imports/edits or verify backups.',
+      };
+    }
+    if (chain.unsealed) {
+      return {
+        status: 'warn', label: 'memory health',
+        detail: 'Content checksums verified. Metadata and tail protection have not been initialized.',
+        fix: 'Stop old writers, run engram status, then repeat this check.',
+      };
     }
   } catch (err) {
     return {
@@ -427,11 +437,12 @@ function checkLifecycleHooks(): CheckResult {
         for (const group of groups ?? []) {
           for (const hook of group.hooks ?? []) {
             const command = hook.command ?? '';
-            if (!command.includes('engram') && !command.includes('.engram/')) continue;
+            const managed = managedHookPath(command);
+            if (!managed && !command.includes('.engram/hooks/')) continue;
             configured++;
             if (event === 'Stop' && command.includes('autosave')) legacy.push(configPath);
             const match = command.match(/^node\s+(?:"([^"]+)"|'([^']+)'|(\S+))/);
-            const script = match?.[1] ?? match?.[2] ?? match?.[3];
+            const script = managed ?? match?.[1] ?? match?.[2] ?? match?.[3];
             if (script?.endsWith('.mjs')) {
               if (!fs.existsSync(script)) {
                 missingScripts.push(script);
@@ -528,26 +539,22 @@ export interface DoctorOptions {
   url?: string;
 }
 
-async function checkRemoteAuth(dataDir: string): Promise<CheckResult[]> {
+export async function checkRemoteAuth(dataDir: string): Promise<CheckResult[]> {
   const checks: CheckResult[] = [];
   const tokensPath = resolveTokensFilePath(dataDir);
-  if (tokensPath && fs.existsSync(tokensPath)) {
+  if (tokensPath) {
     try {
       const cfg = loadTokensFile(tokensPath);
-      const stat = fs.statSync(tokensPath);
-      const worldReadable = (stat.mode & 0o077) !== 0;
       checks.push({
-        status: worldReadable ? 'warn' : 'ok',
-        label: 'tokens.yaml',
-        detail: `${tokensPath} (${cfg.tokens.length} tokens, ${cfg.oauth_clients.length} OAuth clients${worldReadable ? ' — loose perms!' : ''})`,
-        ...(worldReadable ? { fix: `chmod 600 ${tokensPath}` } : {}),
+        status: 'ok', label: 'tokens.yaml',
+        detail: `${tokensPath} (${cfg.tokens.length} tokens, ${cfg.oauth_clients.length} OAuth clients)`,
       });
     } catch (err) {
+      const permissions = (err as Error).message.includes('chmod 600');
       checks.push({
-        status: 'fail',
-        label: 'tokens.yaml',
-        detail: `invalid schema at ${tokensPath}: ${(err as Error).message.slice(0, 120)}`,
-        fix: 'Fix tokens.yaml syntax (see docs/REMOTE_MCP.md).',
+        status: 'fail', label: 'tokens.yaml',
+        detail: permissions ? `Unsafe file permissions: ${tokensPath}` : `Unreadable or invalid token file: ${tokensPath}`,
+        fix: permissions ? `chmod 600 ${tokensPath}` : 'Check the file path and tokens.yaml syntax (see docs/REMOTE_MCP.md).',
       });
     }
   } else if (process.env['ENGRAM_API_TOKEN']) {
@@ -730,10 +737,11 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<void> {
   }
   results.push(checkAgentInstructions());
   results.push(checkLifecycleHooks());
-  results.push(checkMemoryHealth(config.dataDir, config.namespace, config.dbFilename));
+  results.push(checkMemoryHealth(config));
 
+  const authChecks = await checkRemoteAuth(config.dataDir);
+  results.push(...authChecks.filter(r => options.remote || (r.label === 'tokens.yaml' && r.status === 'fail')));
   if (options.remote) {
-    results.push(...await checkRemoteAuth(config.dataDir));
     const probeUrl = options.url ?? process.env['ENGRAM_PUBLIC_URL'] ?? 'http://127.0.0.1:3333';
     results.push(...await checkRemoteEndpoint(probeUrl));
   }

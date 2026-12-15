@@ -1,9 +1,14 @@
-import { createHash } from 'node:crypto';
+import {
+  contentChecksum, initializeEventHeads, rowDigest, verifyEventIntegrity, type EventHead,
+} from './event-integrity.js';
 import type { DbAdapter, DbStatement } from './driver.js';
 import type { Event, EventType, EventSource, EventRow } from '../types/index.js';
 import { eventFromRow } from '../types/index.js';
 
 type Stmt = DbStatement;
+type NewEvent = Pick<Event, 'type' | 'source' | 'content'> &
+  Partial<Pick<Event, 'timestamp' | 'session_id' | 'state_ref' | 'agent_id' | 'role' | 'task_id'>>;
+type Tail = EventHead & { checksum: string };
 
 export class EventLog {
   private namespace: string;
@@ -14,96 +19,84 @@ export class EventLog {
   private queryByTypeStmt: Stmt;
   private queryBySessionStmt: Stmt;
   private queryRecentStmt: Stmt;
-  private verifyAllStmt: Stmt;
+  private readHead: Stmt;
+  private saveHead: Stmt;
   private queryByTaskStmt: Stmt;
   private queryByAgentStmt: Stmt;
-  private appendTxn: (params: {
-    type: EventType;
-    source: EventSource;
-    session_id?: string;
-    content: Record<string, unknown>;
-    state_ref?: string[];
-    agent_id?: string | null;
-    role?: string | null;
-    task_id?: string | null;
-  }) => Event;
+  private appendTxn: (params: NewEvent) => Event;
 
   constructor(private db: DbAdapter, namespace: string = 'default') {
     this.namespace = namespace;
 
+    initializeEventHeads(db);
+    this.readHead = db.prepare('SELECT last_id, digest FROM event_heads WHERE namespace = ?');
+    this.saveHead = db.prepare(`
+      INSERT INTO event_heads (namespace, last_id, digest) VALUES (?, ?, ?)
+      ON CONFLICT(namespace) DO UPDATE SET last_id = excluded.last_id, digest = excluded.digest
+    `);
     this.insertStmt = db.prepare(`
-      INSERT INTO events (type, source, session_id, content, state_ref, checksum, namespace, agent_id, role, task_id)
-      VALUES (@type, @source, @session_id, @content, @state_ref, @checksum, @namespace, @agent_id, @role, @task_id)
+      INSERT INTO events (type, source, session_id, content, state_ref, checksum, namespace, agent_id, role, task_id, timestamp)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, coalesce(?, strftime('%Y-%m-%dT%H:%M:%f','now')))
+      RETURNING *
     `);
 
     // All reads scoped by namespace so per-namespace checksum chains stay independent
     this.getByIdStmt = db.prepare('SELECT * FROM events WHERE id = ? AND namespace = ?');
-    this.getLastStmt = db.prepare('SELECT * FROM events WHERE namespace = ? ORDER BY id DESC LIMIT 1');
+    this.getLastStmt = db.prepare('SELECT id, checksum FROM events WHERE namespace = ? ORDER BY id DESC LIMIT 1');
     this.queryByTypeStmt = db.prepare('SELECT * FROM events WHERE type = ? AND namespace = ? ORDER BY id DESC LIMIT ?');
     this.queryBySessionStmt = db.prepare('SELECT * FROM events WHERE session_id = ? AND namespace = ? ORDER BY id ASC');
     this.queryRecentStmt = db.prepare('SELECT * FROM events WHERE namespace = ? ORDER BY id DESC LIMIT ?');
-    this.verifyAllStmt = db.prepare('SELECT * FROM events WHERE namespace = ? ORDER BY id ASC');
     this.queryByTaskStmt = db.prepare('SELECT * FROM events WHERE task_id = ? AND namespace = ? ORDER BY id DESC LIMIT ?');
     this.queryByAgentStmt = db.prepare('SELECT * FROM events WHERE agent_id = ? AND namespace = ? ORDER BY id DESC LIMIT ?');
 
-    // C2 fix: Atomic read-last-checksum + insert prevents race conditions.
-    // .immediate: acquire the write lock at BEGIN. This txn reads the last
-    // event (for the checksum chain) then writes; a default DEFERRED txn would
-    // start read-only and, under a concurrent writer in WAL mode, fail the
-    // read→write upgrade with SQLITE_BUSY_SNAPSHOT — which busy_timeout does NOT
-    // retry. Standalone append() (e.g. the MCP log_event tool) thus stays safe
-    // with multiple clients on one DB file. When append() runs nested inside a
-    // mutate/link/merge IMMEDIATE txn, the driver uses a SAVEPOINT and
-    // ignores the mode, so that path is unchanged.
-    this.appendTxn = db.transaction((params: {
-      type: EventType;
-      source: EventSource;
-      session_id?: string;
-      content: Record<string, unknown>;
-      state_ref?: string[];
-      agent_id?: string | null;
-      role?: string | null;
-      task_id?: string | null;
-    }): Event => {
-      const contentStr = JSON.stringify(params.content);
-      const stateRefStr = params.state_ref ? JSON.stringify(params.state_ref) : null;
-
-      // Per-namespace chain: read last event in THIS namespace
-      const lastEvent = this.getLastStmt.get(this.namespace) as EventRow | undefined;
-      const prevChecksum = lastEvent?.checksum ?? '';
-      const checksum = createHash('sha256')
-        .update(prevChecksum + contentStr)
-        .digest('hex');
-
-      const result = this.insertStmt.run({
-        type: params.type,
-        source: params.source,
-        session_id: params.session_id ?? null,
-        content: contentStr,
-        state_ref: stateRefStr,
-        checksum,
-        namespace: this.namespace,
-        agent_id: params.agent_id ?? null,
-        role: params.role ?? null,
-        task_id: params.task_id ?? null,
-      });
-
-      const row = this.getByIdStmt.get(result.lastInsertRowid, this.namespace) as EventRow;
+    // IMMEDIATE serializes writers. Inside a state-tree transaction this is a savepoint.
+    this.appendTxn = db.transaction((params: NewEvent) => {
+      const tail = this.tail();
+      const row = this.insert(params, tail);
+      this.saveHead.run(namespace, tail.last_id, tail.digest);
       return eventFromRow(row);
     }).immediate;
   }
 
-  append(params: {
-    type: EventType;
-    source: EventSource;
-    session_id?: string;
-    content: Record<string, unknown>;
-    state_ref?: string[];
-    agent_id?: string | null;
-    role?: string | null;
-    task_id?: string | null;
-  }): Event {
+  private tail(): Tail {
+    const last = this.getLastStmt.get(this.namespace) as Pick<EventRow, 'id' | 'checksum'> | undefined;
+    const head = this.readHead.get(this.namespace) as EventHead | undefined;
+    if (last?.id !== head?.last_id) {
+      throw new Error(`Event tail mismatch in ${this.namespace}. Run engram doctor before appending.`);
+    }
+    return { last_id: last?.id ?? 0, checksum: last?.checksum ?? '', digest: head?.digest ?? '' };
+  }
+
+  private insert(params: NewEvent, tail: Tail): EventRow {
+    const content = JSON.stringify(params.content);
+    const checksum = contentChecksum(tail.checksum, content);
+    const row = this.insertStmt.all(
+      params.type, params.source, params.session_id ?? null, content,
+      params.state_ref ? JSON.stringify(params.state_ref) : null, checksum, this.namespace,
+      params.agent_id ?? null, params.role ?? null, params.task_id ?? null, params.timestamp ?? null,
+    )[0] as EventRow;
+    tail.checksum = checksum;
+    tail.last_id = row.id;
+    tail.digest = rowDigest(tail.digest, row);
+    return row;
+  }
+
+  append(params: NewEvent): Event {
     return this.appendTxn(params);
+  }
+
+  /** Consume a stream in one transaction, updating the committed head once. */
+  appendImported(events: Iterable<Event>, ids: Map<number, number>): number {
+    return this.db.transaction(() => {
+      const tail = this.tail();
+      let count = 0;
+      for (const event of events) {
+        ids.set(event.id, this.insert(event, tail).id);
+        count++;
+      }
+      if (count) this.saveHead.run(this.namespace, tail.last_id, tail.digest);
+      return count;
+    }).immediate();
   }
 
   getById(id: number): Event | null {
@@ -137,20 +130,6 @@ export class EventLog {
   }
 
   verifyIntegrity(): { valid: boolean; brokenAt?: number } {
-    const allEvents = this.verifyAllStmt.all(this.namespace) as EventRow[];
-    let prevChecksum = '';
-
-    for (const row of allEvents) {
-      const expected = createHash('sha256')
-        .update(prevChecksum + row.content)
-        .digest('hex');
-
-      if (row.checksum !== expected) {
-        return { valid: false, brokenAt: row.id };
-      }
-      prevChecksum = row.checksum!;
-    }
-
-    return { valid: true };
+    return verifyEventIntegrity(this.db, this.namespace);
   }
 }

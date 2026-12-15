@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { ConfigSchema, type Config } from './schema.js';
+import { readEngramEnv } from './load-env-file.js';
 
 export type { Config };
 
@@ -16,14 +17,13 @@ export interface ConfigOverrides {
 }
 
 /**
- * Precedence (highest → lowest): explicit overrides > environment > defaults.
+ * Precedence (highest → lowest): explicit overrides > environment > selected engram.env > defaults.
  * Programmatic overrides must win so request-scoped settings (e.g., namespace
- * per REST request) aren't clobbered by ambient environment variables. The CLI
- * loads engram.env before calling this function. Library consumers opt in by
- * calling autoLoadEngramEnv themselves.
+ * per REST request) aren't clobbered by ambient environment variables.
+ * Read only the selected data directory's file without changing process.env.
  */
 export function loadConfig(overrides: ConfigOverrides = {}): Config {
-  const env = process.env;
+  const env = readEngramEnv(overrides.dataDir);
   const explicitDataDir = overrides.dataDir ?? env['ENGRAM_DATA_DIR'];
   const embeddingProvider = overrides.embedding?.provider ?? env['ENGRAM_EMBEDDING_PROVIDER'];
   const explicitDimension = overrides.embedding?.dimension
@@ -71,6 +71,9 @@ export function loadConfig(overrides: ConfigOverrides = {}): Config {
   };
 
   const parsed = ConfigSchema.parse(raw);
+  if (parsed.dbFilename.toLowerCase() === parsed.vecDbFilename.toLowerCase()) {
+    throw new Error('Main and vector database filenames must differ');
+  }
 
   return {
     ...parsed,

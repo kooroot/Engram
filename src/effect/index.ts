@@ -40,7 +40,7 @@ import {
   type PolicyHookService,
 } from '../policy/index.js';
 import type { ToolModule } from '../tools/context.js';
-import { assertValidNamespace } from '../tools/context.js';
+import { assertValidNamespace, assertValidReadScope } from '../tools/context.js';
 import { resolveAndAuthorizeBriefScopes } from '../tools/context-brief.js';
 
 export {
@@ -274,9 +274,9 @@ export function buildEngramService(
 
     getContext: (caller, input) =>
       Effect.gen(function* () {
-        const readScopes = input.read_scopes && input.read_scopes.length > 0
-          ? input.read_scopes
-          : (input.namespace ? [input.namespace] : [...caller.readScopes]);
+        const readScopes = yield* wrapSync('INVALID_NAMESPACE', () => input.read_scopes?.length
+          ? input.read_scopes.map(assertValidReadScope)
+          : [assertValidNamespace(input.namespace ?? caller.defaultNamespace ?? core.config.namespace)]);
         yield* policy.authorize(caller, 'get_context', { ...input, read_scopes: readScopes });
         return yield* wrapAsync('GET_CONTEXT_FAILED', () =>
           getContext(core, {
@@ -295,7 +295,7 @@ export function buildEngramService(
           try: () => resolveAndAuthorizeBriefScopes({
             policy,
             caller,
-            defaultNamespace: core.config.namespace,
+            defaultNamespace: caller.defaultNamespace ?? core.config.namespace,
             project: input.project,
             task_id: input.task_id,
             read_scopes: input.read_scopes,
@@ -331,9 +331,9 @@ export function buildEngramService(
 
     handoffRead: (caller, input) =>
       Effect.gen(function* () {
-        const scopes = input.read_scopes && input.read_scopes.length > 0
-          ? input.read_scopes
-          : [...caller.readScopes];
+        const scopes = yield* wrapSync('INVALID_NAMESPACE', () => input.read_scopes?.length
+          ? input.read_scopes.map(assertValidReadScope)
+          : [assertValidNamespace(caller.defaultNamespace ?? core.config.namespace)]);
         yield* policy.authorize(caller, 'engram_handoff_pack', { ...input, mode: 'read', read_scopes: scopes });
         return yield* wrapSync('HANDOFF_READ_FAILED', () => {
           const handoffs = core.handoffStore.listByTask(input.task_id, scopes, input.limit ?? 5);

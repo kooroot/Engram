@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-import { getHookTemplates, patchCodexHooksFlag } from '../../src/cli/onboard.js';
+import { getHookTemplates, patchCodexHooksFlag, installHooks } from '../../src/cli/hooks.js';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'twin-hooks-'));
 const STUB_BIN_DIR = path.join(TMP, 'bin');
@@ -16,6 +16,10 @@ fs.mkdirSync(HOOK_DIR);
 // response read from ENGRAM_STUB_OUT (if set).
 const STUB = `#!/usr/bin/env node
 import { writeFileSync, readFileSync } from 'node:fs';
+if (process.env.ENGRAM_STUB_ENV) {
+  const { ENGRAM_DATA_DIR, ENGRAM_NAMESPACE, ENGRAM_AGENT_ID, ENGRAM_HOST_AI } = process.env;
+  process.stdout.write(JSON.stringify([ENGRAM_DATA_DIR, ENGRAM_NAMESPACE, ENGRAM_AGENT_ID, ENGRAM_HOST_AI]));
+}
 const log = process.env['ENGRAM_STUB_LOG'];
 const outPath = process.env['ENGRAM_STUB_OUT'];
 const exit = parseInt(process.env['ENGRAM_STUB_EXIT'] || '0', 10);
@@ -28,10 +32,8 @@ process.exit(exit);
 const STUB_PATH = path.join(STUB_BIN_DIR, 'engram-stub');
 fs.writeFileSync(STUB_PATH, STUB, { mode: 0o755 });
 
-// Render templates with the absolute stub path baked in. This mirrors what
-// `engram onboard` does in production: it resolves `which engram` at install
-// time so the hook works under environments without the user's PATH.
-const tpl = getHookTemplates({ engramBin: STUB_PATH, hostAi: 'claude' });
+const defaults = { dataDir: TMP, namespace: 'default' };
+const tpl = getHookTemplates({ ...defaults, engramBin: STUB_PATH, hostAi: 'claude' });
 
 function writeHook(name: string, body: string): string {
   const p = path.join(HOOK_DIR, name);
@@ -56,9 +58,83 @@ function runHook(
   };
 }
 
+it('binds each hook to the configured database and namespace independently of shell settings', () => {
+  const dataDir = path.join(TMP, "shared $HOME's folder");
+  const settings = { engramBin: STUB_PATH, hostAi: 'codex' as const, dataDir, namespace: 'project:hub' };
+  const rendered = getHookTemplates(settings);
+  const script = writeHook('check-env.mjs', rendered.promptInject);
+  const result = runHook(script, JSON.stringify({ prompt: 'status' }), {
+    ENGRAM_DATA_DIR: '/unrelated', ENGRAM_NAMESPACE: 'default', ENGRAM_STUB_ENV: '1',
+  });
+  expect(result.stdout).toBe(JSON.stringify([dataDir, 'project:hub', 'codex', 'codex']));
+});
+
+describe('installHooks', () => {
+  for (const hostAi of ['claude', 'codex', 'gemini'] as const) {
+    it(`preserves unrelated ${hostAi} handlers, even in a mixed group and after moving databases`, () => {
+      const home = fs.mkdtempSync(path.join(TMP, 'home-'));
+      const options = { engramBin: STUB_PATH, hostAi, dataDir: path.join(home, 'old'), namespace: 'project:hub' };
+      installHooks(options, home);
+      const file = path.join(home, '.' + hostAi, hostAi === 'codex' ? 'hooks.json' : 'settings.json');
+      const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+      const config = read();
+      const foreign = path.join(home, 'other', 'hooks', 'session-start.mjs');
+      fs.mkdirSync(path.dirname(foreign), { recursive: true });
+      fs.writeFileSync(foreign, '// my own tool');
+      const keep = [
+        { type: 'command', command: 'node ' + JSON.stringify(foreign) },
+        { type: 'command', command: 'echo keep' },
+        { type: 'command', command: 'node "/my/hooks/prompt-inject.mjs"' },
+      ];
+      config.hooks.SessionStart[0].matcher = 'keep-this-matcher';
+      config.hooks.SessionStart[0].hooks.push(...keep);
+      // Earlier generated commands had an unquoted absolute script path.
+      const old = config.hooks.SessionEnd[0].hooks[0];
+      config.hooks.Stop = [{ hooks: [{ ...old, command: old.command.replaceAll('"', '') }, keep[1]] }];
+      config.unrelated = { value: 42 };
+      fs.writeFileSync(file, JSON.stringify(config));
+      const moved = { ...options, dataDir: path.join(home, "shared $HOME's folder") };
+      installHooks(moved, home);
+      const first = read();
+      installHooks(moved, home);
+      const result = read();
+      expect(result).toEqual(first);
+      expect(result.unrelated.value).toBe(42);
+      expect(result.hooks.SessionStart).toHaveLength(2);
+      expect(result.hooks.SessionStart[0]).toEqual({ matcher: 'keep-this-matcher', hooks: keep });
+      expect(result.hooks.Stop).toEqual([{ hooks: [keep[1]] }]);
+      expect(result.hooks.SessionEnd).toHaveLength(1);
+      expect(result.hooks.SessionEnd[0].hooks[0].timeout).toBe(hostAi === 'codex' ? 3 : hostAi === 'claude' ? 30 : 30000);
+      const child = spawnSync(result.hooks.SessionStart[1].hooks[0].command, {
+        shell: true, encoding: 'utf8', env: { ...process.env, ENGRAM_STUB_ENV: '1' },
+      });
+      expect(child.status).toBe(0);
+      expect(JSON.parse(child.stdout)).toEqual([moved.dataDir, 'project:hub', hostAi, hostAi]);
+      expect(fs.readFileSync(foreign, 'utf8')).toBe('// my own tool');
+    });
+  }
+
+  it('does not overwrite unmanaged files or invalid settings', () => {
+    const home = fs.mkdtempSync(path.join(TMP, 'conflict-'));
+    const file = path.join(home, '.claude', 'settings.json');
+    const options = { ...defaults, dataDir: home, hostAi: 'claude' as const, engramBin: STUB_PATH };
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, '{invalid');
+    expect(() => installHooks(options, home)).toThrow();
+    expect(fs.readFileSync(file, 'utf8')).toBe('{invalid');
+    fs.writeFileSync(file, '{}');
+    const script = path.join(home, 'hooks', 'session-start.mjs');
+    fs.mkdirSync(path.dirname(script));
+    fs.writeFileSync(script, '// my custom script');
+    expect(() => installHooks(options, home)).toThrow(/unmanaged hook/);
+    expect(fs.readFileSync(script, 'utf8')).toBe('// my custom script');
+    expect(fs.readFileSync(file, 'utf8')).toBe('{}');
+  });
+});
+
 describe('getHookTemplates substitution', () => {
   it('substitutes the engram binary path in all three templates', () => {
-    const t = getHookTemplates({ engramBin: '/usr/local/bin/engram', hostAi: 'claude' });
+    const t = getHookTemplates({ ...defaults, engramBin: '/usr/local/bin/engram', hostAi: 'claude' });
     expect(t.sessionStart).toContain('ENGRAM_BIN = "/usr/local/bin/engram"');
     expect(t.promptInject).toContain('ENGRAM_BIN = "/usr/local/bin/engram"');
     expect(t.sessionEndAutosave).toContain('ENGRAM_BIN = "/usr/local/bin/engram"');
@@ -72,14 +148,8 @@ describe('getHookTemplates substitution', () => {
     expect(t.sessionEndAutosave).not.toContain('__STOP_NOOP__');
   });
 
-  it('defaults to bare "engram" + claude when no args are given', () => {
-    const t = getHookTemplates();
-    expect(t.sessionStart).toContain('ENGRAM_BIN = "engram"');
-    expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "claude"');
-  });
-
   it('renders the current object signature as a claude variant', () => {
-    const t = getHookTemplates({ engramBin: '/some/bin/engram', hostAi: 'claude' });
+    const t = getHookTemplates({ ...defaults, engramBin: '/some/bin/engram', hostAi: 'claude' });
     expect(t.sessionStart).toContain('ENGRAM_BIN = "/some/bin/engram"');
     expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "claude"');
     expect(t.sessionEndAutosave).not.toContain('"continue": true');
@@ -87,7 +157,7 @@ describe('getHookTemplates substitution', () => {
 
   it('safely encodes quotes, backslashes and replacement markers in binary paths', () => {
     const binary = `/tmp/eng'ram\\$&/bin`;
-    const t = getHookTemplates({ engramBin: binary, hostAi: 'codex' });
+    const t = getHookTemplates({ ...defaults, engramBin: binary, hostAi: 'codex' });
     expect(t.sessionStart).toContain(`ENGRAM_BIN = ${JSON.stringify(binary)}`);
     expect(t.promptInject).toContain(`ENGRAM_BIN = ${JSON.stringify(binary)}`);
     expect(t.sessionEndAutosave).toContain(`ENGRAM_BIN = ${JSON.stringify(binary)}`);
@@ -96,7 +166,7 @@ describe('getHookTemplates substitution', () => {
 
 describe('getHookTemplates per-host-AI variants', () => {
   it('claude variant uses a silent session-end hook', () => {
-    const t = getHookTemplates({ engramBin: '/bin/engram', hostAi: 'claude' });
+    const t = getHookTemplates({ ...defaults, engramBin: '/bin/engram', hostAi: 'claude' });
     expect(t.sessionEndAutosave).not.toContain('"continue": true');
     expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "claude"');
     expect(t.promptInject).toContain('ENGRAM_HOST_AI = "claude"');
@@ -104,7 +174,7 @@ describe('getHookTemplates per-host-AI variants', () => {
   });
 
   it('codex variant uses a silent session-end hook', () => {
-    const t = getHookTemplates({ engramBin: '/bin/engram', hostAi: 'codex' });
+    const t = getHookTemplates({ ...defaults, engramBin: '/bin/engram', hostAi: 'codex' });
     expect(t.sessionEndAutosave).not.toContain('"continue": true');
     expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "codex"');
     expect(t.promptInject).toContain('ENGRAM_HOST_AI = "codex"');
@@ -112,7 +182,7 @@ describe('getHookTemplates per-host-AI variants', () => {
   });
 
   it('gemini variant uses a silent session-end hook', () => {
-    const t = getHookTemplates({ engramBin: '/bin/engram', hostAi: 'gemini' });
+    const t = getHookTemplates({ ...defaults, engramBin: '/bin/engram', hostAi: 'gemini' });
     expect(t.sessionEndAutosave).not.toContain('"continue": true');
     expect(t.sessionStart).toContain('ENGRAM_HOST_AI = "gemini"');
     expect(t.promptInject).toContain('ENGRAM_HOST_AI = "gemini"');
@@ -121,7 +191,7 @@ describe('getHookTemplates per-host-AI variants', () => {
 
   it('all variants forward ENGRAM_HOST_AI via env to the engram subprocess', () => {
     for (const hostAi of ['claude', 'codex', 'gemini'] as const) {
-      const t = getHookTemplates({ engramBin: '/bin/engram', hostAi });
+      const t = getHookTemplates({ ...defaults, engramBin: '/bin/engram', hostAi });
       // execFileSync / spawn options blob includes `env: { ...process.env, ENGRAM_HOST_AI }`
       expect(t.sessionStart).toContain('ENGRAM_HOST_AI');
       expect(t.sessionStart).toMatch(/env:\s*\{[^}]*ENGRAM_HOST_AI/);
@@ -132,7 +202,7 @@ describe('getHookTemplates per-host-AI variants', () => {
 
   it('no leftover placeholders in any variant', () => {
     for (const hostAi of ['claude', 'codex', 'gemini'] as const) {
-      const t = getHookTemplates({ engramBin: '/bin/engram', hostAi });
+      const t = getHookTemplates({ ...defaults, engramBin: '/bin/engram', hostAi });
       for (const body of [t.sessionStart, t.promptInject, t.sessionEndAutosave]) {
         expect(body).not.toContain('__ENGRAM_BIN__');
         expect(body).not.toContain('__HOST_AI__');
@@ -308,6 +378,27 @@ describe('twin Claude Code hook templates', () => {
       expect(argv).toContain('200000');
     });
 
+    it('claims an unchanged transcript once and only prunes expired Engram stamps', async () => {
+      const transcript = path.join(TMP, 'session.jsonl');
+      fs.writeFileSync(transcript, JSON.stringify({ message: 'a'.repeat(1000) }));
+      const stamps = path.join(TMP, 'autosave-stamps');
+      fs.mkdirSync(stamps, { recursive: true });
+      const old = path.join(stamps, 'engram-' + '1'.repeat(64) + '.stamp');
+      const foreign = path.join(stamps, 'personal.stamp');
+      for (const file of [old, foreign]) {
+        fs.writeFileSync(file, '');
+        fs.utimesSync(file, new Date(0), new Date(0));
+      }
+      for (let i = 0; i < 2; i++) {
+        const result = runHook(scriptPath, JSON.stringify({ transcript_path: transcript }), { ENGRAM_STUB_LOG: logFile });
+        expect(result.status).toBe(0);
+      }
+      expect(fs.existsSync(old)).toBe(false);
+      expect(fs.existsSync(foreign)).toBe(true);
+      for (let i = 0; i < 50 && !fs.existsSync(logFile); i++) await new Promise(r => setTimeout(r, 20));
+      expect(fs.readFileSync(logFile, 'utf8').trim().split('\n')).toHaveLength(1);
+    });
+
     it('exits 0 silently when transcript_path is missing', () => {
       const { status } = runHook(
         scriptPath,
@@ -320,7 +411,7 @@ describe('twin Claude Code hook templates', () => {
 
     it('does not crash when engram binary is missing', async () => {
       // Render template pointing at a non-existent path
-      const brokenTpl = getHookTemplates({ engramBin: '/nonexistent/path/to/engram', hostAi: 'claude' });
+      const brokenTpl = getHookTemplates({ ...defaults, engramBin: '/nonexistent/path/to/engram', hostAi: 'claude' });
       const brokenScript = writeHook('stop-broken.mjs', brokenTpl.sessionEndAutosave);
       const { status } = runHook(
         brokenScript,

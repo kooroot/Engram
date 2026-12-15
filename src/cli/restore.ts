@@ -3,7 +3,9 @@ import path from 'node:path';
 import * as p from '@clack/prompts';
 import chalk from 'chalk';
 import type { EngramCore } from '../service.js';
-import { openDatabase } from '../db/driver.js';
+import { openDatabase, knownMigrations, MAIN_MIGRATIONS, VEC_MIGRATIONS } from '../db/index.js';
+import { verifyJournal } from '../db/event-integrity.js';
+import { randomUUID } from 'node:crypto';
 import { listBackups, createBackup, pruneOldBackups, type BackupEntry } from './backup.js';
 
 export interface RestoreOptions {
@@ -42,7 +44,26 @@ export function hasOtherOpenConnections(dbPath: string): boolean {
   }
 }
 
-export async function runRestore(core: EngramCore, opts: RestoreOptions): Promise<void> {
+function validateSnapshot(file: string, kind: 'main' | 'vector'): void {
+  const db = openDatabase(file, { readonly: true });
+  try {
+    const row = db.prepare('PRAGMA quick_check').get() as { quick_check: string };
+    if (row?.quick_check !== 'ok') throw new Error(`Invalid ${kind} backup: SQLite quick_check failed`);
+    const files = kind === 'main' ? MAIN_MIGRATIONS : VEC_MIGRATIONS;
+    const applied = knownMigrations(db, files);
+    if (!applied.size || !applied.has(files[0])) throw new Error(`Invalid ${kind} backup: missing Engram schema`);
+    if (kind === 'main') {
+      const journal = verifyJournal(db);
+      if (!journal.valid) throw new Error(`Invalid event chain in backup: ${journal.namespace}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+type RestoreSource = Pick<EngramCore, 'config'> & Partial<Pick<EngramCore, 'closeAsync'>>;
+
+export async function runRestore(core: RestoreSource, opts: RestoreOptions): Promise<void> {
   const all = listBackups(core);
   if (all.length === 0) {
     throw new Error('No backups found. Run `engram backup` first.');
@@ -108,22 +129,28 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
     throw new Error(`Backup '${target.id}' is missing main database file: ${backupMain}`);
   }
 
-  const tmpMain = `${main}.restore-tmp-${process.pid}`;
-  const tmpVec = `${vec}.restore-tmp-${process.pid}`;
+  const suffix = '.restore-' + randomUUID();
+  const tmpMain = main + suffix;
+  const tmpVec = vec + suffix;
   const hasBackupVec = fs.existsSync(backupVec);
+  if (!hasBackupVec && target.meta.totals.embeddings > 0) {
+    throw new Error(`Backup '${target.id}' is missing its vector database (${target.meta.totals.embeddings} embeddings)`);
+  }
+  for (const file of [main, vec]) {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error(`Cannot replace a non-regular or linked database: ${file}`);
+  }
   let safety: BackupEntry | undefined;
-  let replacing = false;
   try {
-    fs.copyFileSync(backupMain, tmpMain);
-    if (hasBackupVec) fs.copyFileSync(backupVec, tmpVec);
-    if (!opts.noSafetyBackup) {
-      await core.stateTree.drainCallbacks();
-      // The live connection is needed to take a snapshot. Only a successful
-      // restore may advance the retention window.
-      safety = createBackup(core, { label: 'pre-restore', silent: true, skipPrune: true });
+    for (const [source, staged, kind] of [[backupMain, tmpMain, 'main'], [backupVec, tmpVec, 'vector']] as const) {
+      if (kind === 'vector' && !hasBackupVec) continue;
+      const stat = fs.lstatSync(source);
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Invalid ${kind} backup path`);
+      fs.copyFileSync(source, staged, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(staged, 0o600);
+      validateSnapshot(staged, kind);
     }
-
-    await core.closeAsync();
+    await core.closeAsync?.();
     if (!opts.force && (hasOtherOpenConnections(main) || hasOtherOpenConnections(vec))) {
       throw new Error(
         `Restore aborted: another process currently has the Engram database open (${main}). ` +
@@ -131,14 +158,14 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
       );
     }
 
-    replacing = true;
+    if (!opts.noSafetyBackup && fs.existsSync(main)) {
+      safety = createBackup(core, { label: 'pre-restore', silent: true, skipPrune: true });
+    }
     for (const db of [main, vec]) {
       for (const ext of ['-wal', '-shm']) fs.rmSync(db + ext, { force: true });
     }
-    fs.chmodSync(tmpMain, 0o600);
     fs.renameSync(tmpMain, main);
     if (hasBackupVec) {
-      fs.chmodSync(tmpVec, 0o600);
       fs.renameSync(tmpVec, vec);
     } else {
       // Never mix a restored database with another snapshot's vectors.
@@ -146,12 +173,13 @@ export async function runRestore(core: EngramCore, opts: RestoreOptions): Promis
     }
     if (safety) pruneOldBackups(core, undefined, new Set([target.id, safety.id]));
   } finally {
-    for (const copy of [tmpMain, tmpVec]) fs.rmSync(copy, { force: true });
-    if (safety && !replacing) fs.rmSync(safety.path, { recursive: true, force: true });
+    for (const copy of [tmpMain, tmpVec]) {
+      for (const ext of ['', '-shm', '-wal']) fs.rmSync(copy + ext, { force: true });
+    }
   }
 
   console.log(chalk.green(`✓ Restored from ${target.id}`));
-  if (!opts.noSafetyBackup) {
+  if (safety) {
     console.log(chalk.dim('  (Previous state saved as a "pre-restore" backup. Restore that one to undo.)'));
   }
 }

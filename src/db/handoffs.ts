@@ -1,3 +1,4 @@
+import { scopeWhere } from './scopes.js';
 import { monotonicFactory } from 'ulid';
 import type { DbAdapter, DbStatement } from './driver.js';
 import type { HandoffStatus, TaskHandoff } from '../types/index.js';
@@ -56,43 +57,6 @@ function handoffFromRow(row: HandoffRow): TaskHandoff {
 }
 
 const MAX_HANDOFF_JSON_BYTES = 128 * 1024;
-
-function escapeLikePrefix(prefix: string): string {
-  return prefix.replace(/[\\%_]/g, '\\$&');
-}
-
-/**
- * Build SQL predicate + params matching exact scopes and prefix wildcards
- * (e.g. `"project:*"` -> `namespace LIKE 'project:%' ESCAPE '\\'`; authz-12).
- */
-function buildScopeWhere(scopes: readonly string[]): { sql: string; params: string[] } {
-  const exact: string[] = [];
-  const prefixes: string[] = [];
-  for (const raw of scopes) {
-    const s = raw.trim();
-    if (!s) continue;
-    if (s.endsWith('*')) {
-      prefixes.push(s.slice(0, -1));
-    } else {
-      exact.push(s);
-    }
-  }
-
-  const clauses: string[] = [];
-  const params: string[] = [];
-  if (exact.length > 0) {
-    clauses.push(`namespace IN (${exact.map(() => '?').join(',')})`);
-    params.push(...exact);
-  }
-  for (const p of prefixes) {
-    clauses.push("namespace LIKE ? ESCAPE '\\'");
-    params.push(`${escapeLikePrefix(p)}%`);
-  }
-  if (clauses.length === 0) {
-    return { sql: '1 = 0', params: [] };
-  }
-  return { sql: `(${clauses.join(' OR ')})`, params };
-}
 
 /**
  * Storage for cross-agent task handoff packets (`task_handoffs`, migration 014).
@@ -154,7 +118,7 @@ export class HandoffStore {
       ).all(taskId, limit) as HandoffRow[];
       return rows.map(handoffFromRow);
     }
-    const { sql, params } = buildScopeWhere(scopes);
+    const { clause: sql, params } = scopeWhere(scopes);
     const rows = this.db.prepare(
       `SELECT * FROM task_handoffs WHERE task_id = ? AND ${sql} ORDER BY created_at DESC, rowid DESC LIMIT ?`
     ).all(taskId, ...params, limit) as HandoffRow[];
@@ -168,7 +132,7 @@ export class HandoffStore {
       ).all(limit) as HandoffRow[];
       return rows.map(handoffFromRow);
     }
-    const { sql, params } = buildScopeWhere(scopes);
+    const { clause: sql, params } = scopeWhere(scopes);
     const rows = this.db.prepare(
       `SELECT * FROM task_handoffs WHERE ${sql} ORDER BY created_at DESC, rowid DESC LIMIT ?`
     ).all(...params, limit) as HandoffRow[];

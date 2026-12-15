@@ -76,7 +76,9 @@ ongoing decisions and insights to it.
 
 Before creating, \`query_engram\` by \`node_name\` + \`node_type\`. One
 project node per project — its \`summary\` is a RUNNING NARRATIVE that
-evolves across sessions. One decision node per decision — update in
+evolves across sessions. When editing a node, pass its last read
+\`version\` as \`expected_version\`. On \`VERSION_CONFLICT\`, fetch the current
+node and reconcile changes before retrying. One decision node per decision — update in
 place if it changes. Never fork (no v2 nodes).
 
 ### TOKEN DISCIPLINE

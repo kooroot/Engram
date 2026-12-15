@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import chalk from 'chalk';
 import type { EngramCore } from '../service.js';
-import type { DbAdapter } from '../db/driver.js';
+import { openDatabase, type DbAdapter } from '../db/driver.js';
 import { ENGRAM_VERSION } from '../version.js';
 
 export interface BackupMeta {
@@ -30,37 +30,28 @@ export interface BackupEntry {
 }
 
 export const DEFAULT_KEEP = 5;
+type BackupSource = Pick<EngramCore, 'config'>;
 
-function backupRootDir(core: EngramCore): string {
+export function parseKeep(value: string | number): number {
+  const count = Number(value);
+  if (!/^[1-9]\d*$/.test(String(value)) || !Number.isSafeInteger(count)) {
+    throw new Error('backup --keep / ENGRAM_BACKUP_KEEP must be a positive integer');
+  }
+  return count;
+}
+
+function backupRootDir(core: BackupSource): string {
   return path.join(core.config.dataDir, 'backups');
 }
 
-function getKeep(opts: { keep?: number }): number {
-  if (typeof opts.keep === 'number' && opts.keep > 0) return opts.keep;
-  const env = process.env['ENGRAM_BACKUP_KEEP'];
-  if (env) {
-    const n = Number(env);
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-  return DEFAULT_KEEP;
+export function getKeep(opts: { keep?: number } = {}): number {
+  return parseKeep(opts.keep ?? process.env['ENGRAM_BACKUP_KEEP'] ?? DEFAULT_KEEP);
 }
 
-function countMain(core: EngramCore, table: string): number {
-  try {
-    const row = core.mainDb.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number };
-    return row?.n ?? 0;
-  } catch {
-    return 0;
-  }
-}
-
-function countVec(core: EngramCore, table: string): number {
-  try {
-    const row = core.vecDb.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number };
-    return row?.n ?? 0;
-  } catch {
-    return 0;
-  }
+function count(db: DbAdapter, table: string): number {
+  // A future schema may no longer have every table this binary knows.
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) return 0;
+  return (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
 }
 
 function slug(s: string): string {
@@ -75,65 +66,66 @@ export interface CreateBackupOptions {
   skipPrune?: boolean;
 }
 
-function snapshotSqlite(db: DbAdapter, srcPath: string, destPath: string): void {
-  // periphery-08: use SQLite's native transactional `VACUUM INTO` to create a
-  // self-contained, consistent snapshot without touching/vacuuming the live DB.
-  // Fall back to checkpoint + file copy only if a virtual table rejects VACUUM INTO.
-  if (fs.existsSync(destPath)) {
-    try { fs.unlinkSync(destPath); } catch { /* ignore */ }
-  }
-  const escaped = destPath.replace(/'/g, "''");
+/** Copy a consistent SQLite snapshot, including committed pages still in the WAL.
+ * Never initialize the source, change journal modes or copy a live database file. */
+function snapshotSqlite(srcPath: string, destPath: string): void {
+  const db = openDatabase(srcPath, { readonly: true });
   try {
-    db.exec(`VACUUM INTO '${escaped}'`);
-    return;
-  } catch {
-    try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch { /* ignore */ }
-    try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
-    if (fs.existsSync(srcPath)) fs.copyFileSync(srcPath, destPath);
+    db.pragma('busy_timeout = 10000');
+    db.prepare('VACUUM INTO ?').run(destPath);
+    fs.chmodSync(destPath, 0o600);
+  } finally {
+    db.close();
   }
 }
 
-export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): BackupEntry {
-  const root = backupRootDir(core);
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(root, 0o700); } catch { /* best-effort on non-POSIX filesystems */ }
+function snapshotTotals(main: string, vec: string): BackupMeta['totals'] {
+  const db = openDatabase(main, { readonly: true });
+  try {
+    let embeddings = 0;
+    if (fs.existsSync(vec)) {
+      const vectors = openDatabase(vec, { readonly: true });
+      try { embeddings = count(vectors, 'embeddings'); } finally { vectors.close(); }
+    }
+    return {
+      nodes: count(db, 'nodes'), edges: count(db, 'edges'), events: count(db, 'events'),
+      history: count(db, 'node_history'), usage: count(db, 'usage_log'),
+      handoffs: count(db, 'task_handoffs'), embeddings,
+    };
+  } finally {
+    db.close();
+  }
+}
 
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const dirName = opts.label ? `${ts}_${slug(opts.label)}` : ts;
+export function createBackup(core: BackupSource, opts: CreateBackupOptions = {}): BackupEntry {
+  const keep = getKeep(opts);
+  const root = backupRootDir(core);
+  const { dataDir, dbFilename, vecDbFilename, namespace } = core.config;
+  const main = path.join(dataDir, dbFilename);
+  const vec = path.join(dataDir, vecDbFilename);
+  if (!fs.existsSync(main)) throw new Error(`Main database not found: ${main}`);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(root).isDirectory()) throw new Error('Backup root must be a directory');
+  const ts = new Date().toISOString();
+  const label = slug(opts.label ?? '');
+  const dirName = ts.replace(/[:.]/g, '-') + (label ? '_' + label : '');
   const targetDir = path.join(root, dirName);
   fs.mkdirSync(targetDir, { mode: 0o700 });
-
-  const main = path.join(core.config.dataDir, core.config.dbFilename);
-  const vec  = path.join(core.config.dataDir, core.config.vecDbFilename);
-
-  if (fs.existsSync(main)) {
-    const destMain = path.join(targetDir, core.config.dbFilename);
-    snapshotSqlite(core.mainDb.db, main, destMain);
-    try { fs.chmodSync(destMain, 0o600); } catch { /* best-effort */ }
+  let meta: BackupMeta;
+  try {
+    const destMain = path.join(targetDir, dbFilename);
+    const destVec = path.join(targetDir, vecDbFilename);
+    snapshotSqlite(main, destMain);
+    if (fs.existsSync(vec)) snapshotSqlite(vec, destVec);
+    meta = {
+      ts, label: opts.label, namespace, totals: snapshotTotals(destMain, destVec),
+      source: os.hostname(), engramVersion: ENGRAM_VERSION,
+    };
+    fs.writeFileSync(path.join(targetDir, 'meta.json'), JSON.stringify(meta, null, 2), { mode: 0o600, flag: 'wx' });
+  } catch (err) {
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    throw err;
   }
-  if (fs.existsSync(vec)) {
-    const destVec = path.join(targetDir, core.config.vecDbFilename);
-    snapshotSqlite(core.vecDb.db, vec, destVec);
-    try { fs.chmodSync(destVec, 0o600); } catch { /* best-effort */ }
-  }
-
-  const meta: BackupMeta = {
-    ts: new Date().toISOString(),
-    label: opts.label,
-    namespace: core.config.namespace,
-    totals: {
-      nodes:      countMain(core, 'nodes'),
-      edges:      countMain(core, 'edges'),
-      events:     countMain(core, 'events'),
-      history:    countMain(core, 'node_history'),
-      usage:      countMain(core, 'usage_log'),
-      embeddings: countVec(core, 'embeddings'),
-      handoffs:   countMain(core, 'task_handoffs'),
-    },
-    source: os.hostname(),
-    engramVersion: ENGRAM_VERSION,
-  };
-  fs.writeFileSync(path.join(targetDir, 'meta.json'), JSON.stringify(meta, null, 2), { mode: 0o600 });
 
   if (!opts.silent) {
     const total = meta.totals.nodes + meta.totals.edges + meta.totals.events + meta.totals.history + meta.totals.usage + meta.totals.embeddings;
@@ -142,7 +134,6 @@ export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): 
   }
 
   if (!opts.skipPrune) {
-    const keep = getKeep(opts);
     const pruned = pruneOldBackups(core, keep);
     if (pruned > 0 && !opts.silent) {
       console.log(chalk.dim(`  ${pruned} old backup${pruned === 1 ? '' : 's'} pruned (keeping newest ${keep})`));
@@ -152,66 +143,55 @@ export function createBackup(core: EngramCore, opts: CreateBackupOptions = {}): 
   return { id: dirName, path: targetDir, meta };
 }
 
-export function listBackups(core: EngramCore): BackupEntry[] {
+export function listBackups(core: BackupSource): BackupEntry[] {
   const root = backupRootDir(core);
-  if (!fs.existsSync(root)) return [];
-  try { fs.chmodSync(root, 0o700); } catch { /* best-effort */ }
-
+  if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
   const entries: BackupEntry[] = [];
   for (const dir of fs.readdirSync(root)) {
+    if (!/^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z(?:_[a-z0-9-]+)?$/.test(dir)) continue;
     const full = path.join(root, dir);
-    let stat: fs.Stats;
-    try { stat = fs.statSync(full); } catch { continue; }
-    if (!stat.isDirectory()) continue;
-    try { fs.chmodSync(full, 0o700); } catch { /* best-effort */ }
+    const metadata = path.join(full, 'meta.json');
     try {
-      for (const name of fs.readdirSync(full)) {
+      if (!fs.lstatSync(full).isDirectory() || !fs.lstatSync(metadata).isFile()) continue;
+      const meta = JSON.parse(fs.readFileSync(metadata, 'utf8')) as BackupMeta;
+      if (!meta.totals || !meta.namespace || typeof meta.ts !== 'string' || !Number.isFinite(Date.parse(meta.ts))) continue;
+      // A user-supplied parent can be shared. Only harden recognized Engram files.
+      fs.chmodSync(full, 0o700);
+      for (const name of ['meta.json', core.config.dbFilename, core.config.vecDbFilename]) {
         const file = path.join(full, name);
-        if (fs.lstatSync(file).isFile()) fs.chmodSync(file, 0o600);
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (stat?.isFile() && stat.nlink === 1) fs.chmodSync(file, 0o600);
       }
-    } catch { /* best-effort */ }
-
-    let meta: BackupMeta;
-    try {
-      const raw = fs.readFileSync(path.join(full, 'meta.json'), 'utf8');
-      meta = JSON.parse(raw);
-    } catch {
-      meta = {
-        ts: stat.mtime.toISOString(),
-        namespace: 'unknown',
-        totals: { nodes: 0, edges: 0, events: 0, history: 0, usage: 0, embeddings: 0 },
-        source: 'unknown',
-      };
-    }
-    entries.push({ id: dir, path: full, meta });
+      entries.push({ id: dir, path: full, meta });
+    } catch { /* incomplete or unreadable directories are never pruned */ }
   }
 
   entries.sort((a, b) => b.meta.ts.localeCompare(a.meta.ts));
   return entries;
 }
 
-export function pruneOldBackups(core: EngramCore, keep = getKeep({}), protectIds?: ReadonlySet<string>): number {
+export function pruneOldBackups(core: BackupSource, keep = getKeep({}), protectIds?: ReadonlySet<string>): number {
+  parseKeep(keep);
   const all = listBackups(core);
   if (all.length <= keep) return 0;
   const toDelete = all.slice(keep).filter(entry => !protectIds?.has(entry.id));
+  const managed = new Set(['meta.json', core.config.dbFilename, core.config.vecDbFilename]);
+  let removed = 0;
   for (const entry of toDelete) {
-    try { fs.rmSync(entry.path, { recursive: true, force: true }); } catch { /* ignore */ }
+    const files = fs.readdirSync(entry.path, { withFileTypes: true });
+    if (files.some(file => !file.isFile() || !managed.has(file.name)
+      || fs.lstatSync(path.join(entry.path, file.name)).nlink !== 1)) continue;
+    if (!files.some(file => file.name === core.config.dbFilename)) continue;
+    for (const file of files) fs.unlinkSync(path.join(entry.path, file.name));
+    fs.rmdirSync(entry.path);
+    removed++;
   }
-  return toDelete.length;
+  return removed;
 }
 
 // ─── CLI runners ─────────────────────────────────────────
 
-export interface BackupCliOptions {
-  label?: string;
-  keep?: number;
-}
-
-export function runBackup(core: EngramCore, opts: BackupCliOptions): void {
-  createBackup(core, opts);
-}
-
-export function runListBackups(core: EngramCore): void {
+export function runListBackups(core: BackupSource): void {
   const all = listBackups(core);
   const root = backupRootDir(core);
   if (all.length === 0) {

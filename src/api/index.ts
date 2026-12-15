@@ -1,8 +1,10 @@
+import { readEngramEnv } from '../config/load-env-file.js';
 import { Hono } from 'hono';
+import { routePath } from 'hono/route';
+import { isIPv6 } from 'node:net';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
 import { createHash } from 'node:crypto';
-import fs from 'node:fs';
 import type { EngramCore } from '../service.js';
 import { metrics, renderMetrics, startTimer } from '../metrics.js';
 import { log, newRequestId } from '../logger.js';
@@ -10,11 +12,12 @@ import { RateLimiter, type RateLimitConfig } from '../rate-limit.js';
 import { ENGRAM_VERSION } from '../version.js';
 import { EngramPolicyError, ScopeOnlyPolicyService, type PolicyHookService } from '../policy/index.js';
 import { CallerResolver, loadTokensFile, resolveTokensFilePath, TokensFileSchema, type TokensFileConfig } from '../auth/tokens.js';
-import { extractHostnameFromHostHeader, isLoopbackHost, OAuth2Server } from '../auth/oauth.js';
+import { isLoopbackHost, OAuth2Server } from '../auth/oauth.js';
 import { StreamableMcpRouter } from './mcp-transport.js';
+import { VersionConflictError } from '../db/state-tree.js';
 import { IdempotencyConflictError } from '../db/idempotency.js';
 import type { ToolModule } from '../tools/index.js';
-import { type AppEnv, createRouteContext, envInt } from './route-context.js';
+import { type AppEnv, createRouteContext, envInt, validateNamespace } from './route-context.js';
 import { registerReads } from './reads.js';
 import { registerWrites } from './writes.js';
 import { registerTransfer } from './transfer.js';
@@ -70,24 +73,17 @@ async function resolveClientKey(
   return 'anon';
 }
 
-const FIXED_METRIC_PATHS = new Set([
-  '/api/brief', '/api/context', '/api/events', '/api/export', '/api/handoff',
-  '/api/health', '/api/import', '/api/link', '/api/log', '/api/merge',
-  '/api/metrics', '/api/mutate', '/api/namespaces', '/api/nodes',
-  '/api/pin-rule', '/api/search', '/api/status', '/api/usage', '/mcp',
-  '/authorize', '/token', '/revoke', '/register',
-  '/.well-known/oauth-protected-resource', '/.well-known/oauth-authorization-server',
-]);
+const METRIC_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
-/** Normalize dynamic and unknown paths before using them as metric labels. */
-function normalizePath(path: string): string {
-  const normalized = path
-    .replace(/^\/api\/nodes\/[^/]+$/, '/api/nodes/:id')
-    .replace(/^\/api\/edges\/[^/]+$/, '/api/edges/:nodeId')
-    .replace(/^\/api\/history\/[^/]+$/, '/api/history/:nodeId')
-    .replace(/^\/api\/handoff\/[^/]+$/, '/api/handoff/:taskId');
-  if (FIXED_METRIC_PATHS.has(normalized) || normalized.includes('/:')) return normalized;
-  return normalized.startsWith('/api/') ? '/api/:unmatched' : '/:unmatched';
+/** Parse an authority, retaining explicit ports (even 80/443) and bracketed IPv6. */
+function parseHost(value: string): URL | null {
+  if (!/^[a-z0-9._:[\]-]+$/i.test(value) || value.endsWith(':')) return null;
+  try {
+    const url = new URL('engram://' + value.toLowerCase());
+    return url.hostname && url.port !== '0' ? url : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface ApiOptions {
@@ -137,20 +133,19 @@ export interface ApiOptions {
 }
 
 /** Build token list from option or env var */
-function resolveLegacyTokens(opt?: string | string[]): string[] {
+function resolveLegacyTokens(opt: string | string[] | undefined, env: string | undefined): string[] {
   if (Array.isArray(opt)) return opt.filter(Boolean);
   if (typeof opt === 'string') return opt ? [opt] : [];
-  const env = process.env['ENGRAM_API_TOKEN'];
   if (!env) return [];
   return env.split(',').map(t => t.trim()).filter(Boolean);
 }
 
 /** Extract rate limit config from env vars (M3: NaN-safe) */
-function envRateLimit(): RateLimitConfig | false {
-  if (process.env['ENGRAM_RATE_LIMIT'] === 'off') return false;
+function envRateLimit(env: NodeJS.ProcessEnv): RateLimitConfig | false {
+  if (env['ENGRAM_RATE_LIMIT'] === 'off') return false;
   return {
-    burst: envInt('ENGRAM_RATE_BURST', 60),
-    refillPerSecond: envInt('ENGRAM_RATE_PER_SEC', 10),
+    burst: envInt('ENGRAM_RATE_BURST', 60, env),
+    refillPerSecond: envInt('ENGRAM_RATE_PER_SEC', 10, env),
     idleTimeoutMs: 300_000,
   };
 }
@@ -167,8 +162,10 @@ const PUBLIC_PATHS = new Set([
 
 export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
+  const env = readEngramEnv(defaultCore.config.dataDir);
   const allowPerRequest = opts.allowPerRequestNamespace ?? true;
   const policy: PolicyHookService = opts.policy ?? ScopeOnlyPolicyService;
+  const routes = createRouteContext(defaultCore, policy, allowPerRequest, env);
 
   // Load `tokens.yaml` (if provided or discovered on disk).
   // Fail closed on load/parse errors so a broken config never silently disables auth.
@@ -176,13 +173,9 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     ? TokensFileSchema.parse(opts.tokensConfig)
     : undefined;
   if (!tokensConfig && opts.tokensFile !== false) {
-    const filePath = resolveTokensFilePath(defaultCore.config.dataDir, opts.tokensFile);
+    const filePath = resolveTokensFilePath(defaultCore.config.dataDir, opts.tokensFile ?? env.ENGRAM_TOKENS_FILE);
     if (filePath) {
       try {
-          const mode = fs.statSync(filePath).mode;
-          if ((mode & 0o077) !== 0) {
-            throw new Error('tokens.yaml must not be readable or writable by group/others (run chmod 600)');
-          }
         tokensConfig = loadTokensFile(filePath);
         log.info('tokens_loaded', {
           path: filePath,
@@ -200,10 +193,10 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     }
   }
 
-  const legacyTokens = resolveLegacyTokens(opts.authTokens);
+  const legacyTokens = resolveLegacyTokens(opts.authTokens, env.ENGRAM_API_TOKEN);
   if (
     opts.authTokens === undefined
-    && process.env['ENGRAM_API_TOKEN'] !== undefined
+    && env['ENGRAM_API_TOKEN'] !== undefined
     && legacyTokens.length === 0
     && !tokensConfig
   ) {
@@ -214,19 +207,19 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   }
 
   // C-B1: only trust X-Forwarded-For / X-Forwarded-Host when explicitly opted-in
-  const trustProxy = process.env['ENGRAM_TRUST_PROXY'] === '1'
-    || process.env['ENGRAM_TRUST_PROXY'] === 'true';
+  const trustProxy = env['ENGRAM_TRUST_PROXY'] === '1'
+    || env['ENGRAM_TRUST_PROXY'] === 'true';
 
-  const resolvedPublicUrl = opts.publicUrl ?? process.env['ENGRAM_PUBLIC_URL'];
+  const resolvedPublicUrl = opts.publicUrl ?? env['ENGRAM_PUBLIC_URL'];
 
   const oauthServer = new OAuth2Server({
     defaultNamespace: defaultCore.config.namespace,
     clients: tokensConfig?.oauth_clients ?? [],
     db: defaultCore.db,
     publicUrl: resolvedPublicUrl,
-    autoApprove: opts.oauthAutoApprove,
-    approvalSecret: opts.oauthApprovalSecret,
-    dynamicRegistration: opts.oauthDynamicRegistration,
+    autoApprove: opts.oauthAutoApprove ?? env.ENGRAM_OAUTH_AUTO_APPROVE === '1',
+    approvalSecret: opts.oauthApprovalSecret ?? env.ENGRAM_OAUTH_APPROVAL_SECRET,
+    dynamicRegistration: opts.oauthDynamicRegistration ?? env.ENGRAM_OAUTH_DYNAMIC_REGISTRATION === '1',
     maxDynamicClients: opts.oauthMaxDynamicClients,
     maxPendingAuth: opts.oauthMaxPendingAuth,
     bindHost: opts.bindHost,
@@ -242,8 +235,8 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   });
 
   const allowUnauthenticated = opts.allowUnauthenticated
-    ?? (process.env['ENGRAM_ALLOW_UNAUTHENTICATED'] === '1'
-      || process.env['ENGRAM_ALLOW_UNAUTHENTICATED'] === 'true');
+    ?? (env['ENGRAM_ALLOW_UNAUTHENTICATED'] === '1'
+      || env['ENGRAM_ALLOW_UNAUTHENTICATED'] === 'true');
 
   if (opts.bindHost && !isLoopbackHost(opts.bindHost) && !resolver.isAuthRequired && !allowUnauthenticated) {
     throw new Error(
@@ -252,7 +245,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     );
   }
 
-  const rlConfig = opts.rateLimit ?? envRateLimit();
+  const rlConfig = opts.rateLimit ?? envRateLimit(env);
   const limiter = rlConfig === false ? null : new RateLimiter(rlConfig);
   const conninfoPromise = limiter
     ? import('@hono/node-server/conninfo').then(m => m.getConnInfo).catch(() => null)
@@ -277,7 +270,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   });
 
   // Parse explicit CORS origins (default: none — never wildcard `*` by default)
-  const rawCors = opts.corsOrigin ?? process.env['ENGRAM_CORS_ORIGIN'];
+  const rawCors = opts.corsOrigin ?? env['ENGRAM_CORS_ORIGIN'];
   const corsList = Array.isArray(rawCors)
     ? rawCors.map(s => s.trim()).filter(Boolean)
     : (typeof rawCors === 'string'
@@ -287,33 +280,42 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   const allowedOrigins = new Set(corsList.filter(o => o !== '*'));
 
   let publicUrlOrigin: string | null = null;
-  let publicUrlHostname: string | null = null;
+  let publicUrlHost: string | null = null;
   if (resolvedPublicUrl) {
     try {
       const parsedPub = new URL(resolvedPublicUrl);
       publicUrlOrigin = parsedPub.origin;
-      publicUrlHostname = parsedPub.hostname.toLowerCase();
+      publicUrlHost = parsedPub.host.toLowerCase();
     } catch { /* ignore invalid URL */ }
   }
 
   // Parse explicit allowed Host headers for DNS rebinding protection
   const rawAllowedHosts = opts.allowedHosts
-    ?? (process.env['ENGRAM_ALLOWED_HOSTS']
-      ? process.env['ENGRAM_ALLOWED_HOSTS'].split(',').map(s => s.trim()).filter(Boolean)
+    ?? (env['ENGRAM_ALLOWED_HOSTS']
+      ? env['ENGRAM_ALLOWED_HOSTS'].split(',').map(s => s.trim()).filter(Boolean)
       : []);
   const allowAllHosts = rawAllowedHosts.includes('*');
-  const allowedHosts = new Set<string>(rawAllowedHosts.filter(h => h !== '*').map(h => h.toLowerCase()));
-  if (publicUrlHostname) allowedHosts.add(publicUrlHostname);
+  const allowedHosts = new Set<string>();
+  const explicitHosts = new Set<string>();
+  for (const rule of rawAllowedHosts) {
+    if (rule === '*') continue;
+    const parsed = parseHost(isIPv6(rule) ? `[${rule}]` : rule.trim());
+    if (!parsed) throw new Error(`Invalid allowed host: ${rule}. Use hostname, hostname:port or [IPv6]:port.`);
+    allowedHosts.add(parsed.host);
+    explicitHosts.add(parsed.hostname);
+  }
+  if (publicUrlHost) allowedHosts.add(publicUrlHost);
   if (opts.bindHost && opts.bindHost !== '0.0.0.0' && opts.bindHost !== '::') {
-    allowedHosts.add(opts.bindHost.toLowerCase().replace(/^\[|\]$/g, ''));
+    const bound = parseHost(isIPv6(opts.bindHost) ? `[${opts.bindHost}]` : opts.bindHost);
+    if (bound && !explicitHosts.has(bound.hostname)) allowedHosts.add(bound.host);
   }
 
   // DNS Rebinding (Host) + Cross-Origin (Origin) protection middleware
   app.use('*', async (c, next) => {
     if (!allowAllHosts) {
-      const hostHeader = c.req.header('host');
-      const hostname = extractHostnameFromHostHeader(hostHeader);
-      if (hostname && !isLoopbackHost(hostname) && !allowedHosts.has(hostname)) {
+      const hostHeader = c.req.header('host') ?? new URL(c.req.url).host;
+      const host = parseHost(hostHeader);
+      if (!host || (!isLoopbackHost(host.hostname) && !allowedHosts.has(host.hostname) && !allowedHosts.has(host.host))) {
         log.warn('dns_rebinding_blocked', { host: hostHeader, path: c.req.path });
         return c.json({ error: 'Forbidden: invalid Host header' }, 403);
       }
@@ -362,18 +364,15 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       agentId: c.req.header('x-engram-agent-id')?.trim() || undefined,
       role: c.req.header('x-engram-role')?.trim() || undefined,
       taskId: c.req.header('x-engram-task-id')?.trim() || undefined,
-      namespace: c.req.header('x-engram-namespace')?.trim() || undefined,
+      namespace: allowPerRequest ? c.req.header('x-engram-namespace')?.trim() || undefined : undefined,
     };
-
-    if (PUBLIC_PATHS.has(c.req.path)) {
-      c.set('authVerified', false);
-      c.set('caller', resolver.anonymousCaller(headerHints));
-      return next();
+    if (headerHints.namespace && !validateNamespace(headerHints.namespace)) {
+      return c.json({ error: 'Invalid namespace format' }, 400);
     }
 
-    if (!resolver.isAuthRequired) {
+    if (PUBLIC_PATHS.has(c.req.path) || !resolver.isAuthRequired) {
       c.set('authVerified', false);
-      c.set('caller', resolver.anonymousCaller(headerHints));
+      c.set('caller', routes.restrictCaller(resolver.anonymousCaller(headerHints)));
       return next();
     }
 
@@ -383,7 +382,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       if (limited) return limited;
       metrics.authFailures.inc({ reason: 'missing' });
       log.warn('auth_missing', { path: c.req.path });
-      const origin = (opts.publicUrl ?? process.env['ENGRAM_PUBLIC_URL'] ?? new URL(c.req.url).origin).replace(/\/+$/, '');
+      const origin = (opts.publicUrl ?? env['ENGRAM_PUBLIC_URL'] ?? new URL(c.req.url).origin).replace(/\/+$/, '');
       c.header('WWW-Authenticate', `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`);
       return c.json({ error: 'Missing Authorization header' }, 401);
     }
@@ -399,7 +398,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     }
 
     c.set('authVerified', true);
-    c.set('caller', caller);
+    c.set('caller', routes.restrictCaller(caller));
     return next();
   });
 
@@ -428,7 +427,12 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
 
     const duration = stop();
     const status = c.res.status;
-    const labels = { method, path: normalizePath(reqPath), status: String(status) };
+    // Take the router's registered template, never a fragment of the request URL.
+    const matched = routePath(c, -1);
+    const path = matched && !matched.includes('*')
+      ? matched
+      : reqPath.startsWith('/api/') ? '/api/:unmatched' : '/:unmatched';
+    const labels = { method: METRIC_METHODS.has(method) ? method : 'OTHER', path, status: String(status) };
 
     metrics.apiRequests.inc(labels);
     metrics.apiDuration.observe(labels, duration);
@@ -448,7 +452,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
   oauthServer.mount(app as unknown as Hono);
 
   // ─── Remote Streamable HTTP MCP (/mcp) ─────────
-  const MAX_MCP_BYTES = envInt('ENGRAM_MCP_MAX_BYTES', 2 * 1024 * 1024);
+  const MAX_MCP_BYTES = envInt('ENGRAM_MCP_MAX_BYTES', 2 * 1024 * 1024, env);
   app.all('/mcp',
     bodyLimit({
       maxSize: MAX_MCP_BYTES,
@@ -482,7 +486,6 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
     });
   });
 
-  const routes = createRouteContext(defaultCore, policy, allowPerRequest);
   registerReads(app, routes);
   registerWrites(app, routes);
   registerTransfer(app, routes);
@@ -500,7 +503,7 @@ export function createApp(defaultCore: EngramCore, opts: ApiOptions = {}): Hono<
       const pe = err as unknown as { code: string; message: string };
       return c.json({ error: pe.code, message: pe.message }, 403);
     }
-    if (err instanceof IdempotencyConflictError) {
+    if (err instanceof IdempotencyConflictError || err instanceof VersionConflictError) {
       return c.json({ error: err.code, message: err.message }, 409);
     }
     if (err.message.includes('namespace') || err.message.includes('Invalid')) {

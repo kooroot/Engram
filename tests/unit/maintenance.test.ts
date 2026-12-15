@@ -101,6 +101,23 @@ describe('runMaintenance — idempotent confidence decay (P5)', () => {
     expect(after2 / after1).toBeCloseTo(0.95, 5);
   });
 
+  it('keeps active relationships during repeated maintenance without writing on read', () => {
+    const id = seedInactive(180);
+    const project = stateTree.mutate([{ op: 'create', type: 'project', name: 'Hub' }]).results[0]!.node_id;
+    stateTree.link([{ op: 'create', source_id: id, target_id: project, predicate: 'part_of' }]);
+    db.exec("UPDATE nodes SET updated_at = datetime('now', '-180 days')");
+    for (let day = 0; day < 30; day++) {
+      db.exec("UPDATE nodes SET last_decayed_at = datetime('now', '-2 days') WHERE last_decayed_at IS NOT NULL");
+      expect(stateTree.getNode(id)?.archived).toBe(false);
+      const preview = runMaintenance(db, 'default', {}, true);
+      expect(runMaintenance(db)).toEqual(preview);
+    }
+    expect(read(id).confidence).toBe(1);
+    expect(stateTree.getNode(project)?.archived).toBe(false);
+    db.exec('UPDATE edges SET archived = 1');
+    expect(runMaintenance(db).decayed).toBe(1);
+  });
+
   it('leaves recently-active nodes untouched (inactivity gate)', () => {
     const id = seedInactive(5); // < archiveInactiveDays (10)
     const r = runMaintenance(db, 'default', CFG);

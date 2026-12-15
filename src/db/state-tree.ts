@@ -1,3 +1,4 @@
+import { scopeWhere } from './scopes.js';
 import type { DbAdapter, DbStatement } from './driver.js';
 import { ulid } from 'ulid';
 import type {
@@ -20,6 +21,14 @@ import { resolveScopedNodes } from '../engine/scopes.js';
 import type { EventLog } from './event-log.js';
 
 type Stmt = DbStatement;
+
+export class VersionConflictError extends Error {
+  readonly code = 'VERSION_CONFLICT';
+  constructor(id: string, expected: number, actual: number) {
+    super(`Node ${id} changed: expected version ${expected}, found ${actual}. Re-read the node before retrying.`);
+    this.name = 'VersionConflictError';
+  }
+}
 
 /** Upper bound on serialized node properties JSON (storage-19: prevents unbounded merge bloat). */
 const MAX_PROPERTIES_JSON_BYTES = 256 * 1024;
@@ -105,9 +114,9 @@ export class StateTree {
 
     this.getNodeByIdStmt = db.prepare('SELECT * FROM nodes WHERE id = ? AND namespace = ?');
     this.getNodeByNameStmt = db.prepare('SELECT * FROM nodes WHERE name = ? AND namespace = ? AND archived = 0 LIMIT 1');
-    this.getNodesByTypeStmt = db.prepare('SELECT * FROM nodes WHERE type = ? AND namespace = ? AND archived = 0 LIMIT ?');
+    this.getNodesByTypeStmt = db.prepare('SELECT * FROM nodes WHERE type = ? AND namespace = ? AND archived = 0 ORDER BY confidence DESC, updated_at DESC, id DESC LIMIT ?');
     this.searchNodesByNameStmt = db.prepare(
-      'SELECT * FROM nodes WHERE name = ? AND type = ? AND namespace = ? AND archived = 0 LIMIT 1'
+      'SELECT * FROM nodes WHERE name = ? AND type = ? AND namespace = ? AND archived = 0 ORDER BY updated_at DESC, id DESC LIMIT 1'
     );
     this.searchAllNodesStmt = db.prepare(
       'SELECT * FROM nodes WHERE namespace = ? AND archived = 0 LIMIT ?'
@@ -345,30 +354,10 @@ export class StateTree {
     return scopes.length === 1 && scopes[0] === this.namespace;
   }
 
-  private scopeWhere(scopes: readonly string[], col: string = 'namespace'): { clause: string; params: string[] } {
-    if (scopes.includes('*')) return { clause: '1=1', params: [] };
-    const clauses: string[] = [];
-    const params: string[] = [];
-    for (const scope of scopes) {
-      if (scope.endsWith('*')) {
-        const prefix = scope.slice(0, -1)
-          .replace(/\\/g, '\\\\')
-          .replace(/%/g, '\\%')
-          .replace(/_/g, '\\_');
-        clauses.push(`${col} LIKE ? ESCAPE '\\'`);
-        params.push(`${prefix}%`);
-      } else {
-        clauses.push(`${col} = ?`);
-        params.push(scope);
-      }
-    }
-    return { clause: `(${clauses.join(' OR ')})`, params };
-  }
-
   getNodeInScopes(id: string, scopes: readonly string[]): Node | null {
     if (scopes.length === 0) return null;
     if (this.isSingleDefaultScope(scopes)) return this.getNode(id);
-    const { clause, params } = this.scopeWhere(scopes);
+    const { clause, params } = scopeWhere(scopes);
     const row = this.db.prepare(`SELECT * FROM nodes WHERE id = ? AND ${clause}`).get(id, ...params) as NodeRow | undefined;
     return row ? nodeFromRow(row) : null;
   }
@@ -386,7 +375,7 @@ export class StateTree {
 
     // SQLite NOCASE cannot reproduce Unicode NFKC. Read only IDs and names
     // within the requested scopes/type, then hydrate matching rows in one batch.
-    const { clause, params } = this.scopeWhere(scopes);
+    const { clause, params } = scopeWhere(scopes);
     const filter = type === undefined ? '' : ' AND type = ?';
     if (type !== undefined) params.push(type);
     const candidates = this.db.prepare(
@@ -398,10 +387,40 @@ export class StateTree {
     return resolveScopedNodes(nodes)[0] ?? null;
   }
 
+  /** Resolve the working directory before its basename, which may not be unique. */
+  getProjectByCwd(cwd: string): Node | null {
+    const row = this.db.prepare(`
+      SELECT * FROM nodes WHERE namespace = ? AND type = 'project' AND archived = 0
+        AND json_valid(properties) AND json_extract(properties, '$.cwd') = ?
+      ORDER BY updated_at DESC, id DESC LIMIT 1
+    `).get(this.namespace, cwd) as NodeRow | undefined;
+    return row ? nodeFromRow(row) : null;
+  }
+
+  /** Limit each related type after joining live nodes. A large number of facts
+   * must never crowd all decisions out of a project's first-turn brief. */
+  getProjectMemories(projectId: string, limitPerType: number): Node[] {
+    const rows = this.db.prepare(`
+      WITH related AS (
+        SELECT source_id AS id FROM edges WHERE target_id = ? AND namespace = ? AND archived = 0
+        UNION
+        SELECT target_id AS id FROM edges WHERE source_id = ? AND namespace = ? AND archived = 0
+      ), ranked AS (
+        SELECT n.id, row_number() OVER (
+          PARTITION BY n.type ORDER BY n.confidence DESC, n.updated_at DESC, n.id DESC
+        ) AS position
+        FROM related JOIN nodes n ON n.id = related.id
+        WHERE n.archived = 0 AND n.namespace = ? AND n.type IN ('decision', 'insight', 'fact')
+      )
+      SELECT n.* FROM ranked JOIN nodes n ON n.id = ranked.id WHERE ranked.position <= ?
+    `).all(projectId, this.namespace, projectId, this.namespace, this.namespace, limitPerType) as NodeRow[];
+    return rows.map(nodeFromRow);
+  }
+
   getNodesByTypeInScopes(type: string, scopes: readonly string[], limit: number = 100): Node[] {
     if (scopes.length === 0) return [];
     if (this.isSingleDefaultScope(scopes)) return this.getNodesByType(type, limit);
-    const { clause, params } = this.scopeWhere(scopes);
+    const { clause, params } = scopeWhere(scopes);
     const rows = this.db.prepare(
       `SELECT * FROM nodes WHERE type = ? AND ${clause} AND archived = 0 ORDER BY confidence DESC, updated_at DESC LIMIT ?`
     ).all(type, ...params, limit * Math.max(1, scopes.length)) as NodeRow[];
@@ -411,7 +430,7 @@ export class StateTree {
   searchAllNodesInScopes(scopes: readonly string[], limit: number = 100): Node[] {
     if (scopes.length === 0) return [];
     if (this.isSingleDefaultScope(scopes)) return this.searchAllNodes(limit);
-    const { clause, params } = this.scopeWhere(scopes);
+    const { clause, params } = scopeWhere(scopes);
     const rows = this.db.prepare(
       `SELECT * FROM nodes WHERE ${clause} AND archived = 0 ORDER BY confidence DESC, updated_at DESC LIMIT ?`
     ).all(...params, limit * Math.max(1, scopes.length)) as NodeRow[];
@@ -421,7 +440,7 @@ export class StateTree {
   searchFtsInScopes(query: string, scopes: readonly string[], limit: number = 50): Node[] {
     if (scopes.length === 0) return [];
     if (this.isSingleDefaultScope(scopes)) return this.searchFts(query, limit);
-    const { clause, params } = this.scopeWhere(scopes, 'f.namespace');
+    const { clause, params } = scopeWhere(scopes, 'f.namespace');
     const rows = this.db.prepare(`
       SELECT n.* FROM nodes_fts f
       INNER JOIN nodes n ON n.id = f.id
@@ -437,7 +456,7 @@ export class StateTree {
     if (ids.length === 0 || scopes.length === 0) return [];
     if (this.isSingleDefaultScope(scopes)) return this.getNodesByIds(ids, includeArchived);
     const placeholders = ids.map(() => '?').join(',');
-    const { clause, params } = this.scopeWhere(scopes);
+    const { clause, params } = scopeWhere(scopes);
     const archivedFilter = includeArchived ? '' : ' AND archived = 0';
     const rows = this.db.prepare(
       `SELECT * FROM nodes WHERE id IN (${placeholders}) AND ${clause}${archivedFilter}`
@@ -449,7 +468,7 @@ export class StateTree {
     if (ids.length === 0 || scopes.length === 0) return [];
     if (this.isSingleDefaultScope(scopes)) return this.getEdgesForNodes(ids, perAnchorDirLimit);
     const placeholders = ids.map(() => '?').join(',');
-    const { clause, params } = this.scopeWhere(scopes, 'e.namespace');
+    const { clause, params } = scopeWhere(scopes, 'e.namespace');
 
     if (!perAnchorDirLimit || perAnchorDirLimit <= 0) {
       const rows = this.db.prepare(
@@ -480,7 +499,7 @@ export class StateTree {
 
   getNodesByTask(taskId: string, scopes?: readonly string[], limit: number = 100): Node[] {
     const effective = scopes && scopes.length > 0 ? scopes : [this.namespace];
-    const { clause, params } = this.scopeWhere(effective);
+    const { clause, params } = scopeWhere(effective);
     const rows = this.db.prepare(
       `SELECT * FROM nodes WHERE task_id = ? AND ${clause} AND archived = 0 ORDER BY updated_at DESC LIMIT ?`
     ).all(taskId, ...params, limit) as NodeRow[];
@@ -510,6 +529,15 @@ export class StateTree {
   }
 
   // ─── Mutation ────────────────────────────────────────────────
+
+  private nodeForMutation(op: Exclude<MutationOp, { op: 'create' }>): NodeRow {
+    const row = this.getNodeByIdStmt.get(op.node_id, this.namespace) as NodeRow | undefined;
+    if (!row) throw new Error(`Node not found: ${op.node_id}`);
+    if (op.expected_version !== undefined && row.version !== op.expected_version) {
+      throw new VersionConflictError(op.node_id, op.expected_version, row.version);
+    }
+    return row;
+  }
 
   mutate(
     operations: MutationOp[],
@@ -635,10 +663,7 @@ export class StateTree {
             // later create in this batch re-scans and sees the new name (the
             // per-op scan this cache replaced always saw in-txn state).
             batchCandidates.clear();
-            const existing = this.getNodeByIdStmt.get(op.node_id, this.namespace) as NodeRow | undefined;
-            if (!existing) {
-              throw new Error(`Node not found: ${op.node_id}`);
-            }
+            const existing = this.nodeForMutation(op);
 
             const histResult = this.insertHistoryStmt.run({
               node_id: existing.id,
@@ -675,10 +700,7 @@ export class StateTree {
             // A delete removes a dedup target — drop cached candidate lists so
             // a later create in this batch can't merge into the deleted row.
             batchCandidates.clear();
-            const toDelete = this.getNodeByIdStmt.get(op.node_id, this.namespace) as NodeRow | undefined;
-            if (!toDelete) {
-              throw new Error(`Node not found: ${op.node_id}`);
-            }
+            const toDelete = this.nodeForMutation(op);
             const histResult = this.insertHistoryStmt.run({
               node_id: toDelete.id,
               version: toDelete.version,
@@ -696,8 +718,7 @@ export class StateTree {
           }
           case 'unarchive': {
             batchCandidates.clear();
-            const existing = this.getNodeByIdStmt.get(op.node_id, this.namespace) as NodeRow | undefined;
-            if (!existing) throw new Error(`Node not found: ${op.node_id}`);
+            const existing = this.nodeForMutation(op);
             if (!existing.archived) throw new Error(`Node is already active: ${op.node_id}`);
 
             const histResult = this.insertHistoryStmt.run({

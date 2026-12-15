@@ -107,10 +107,9 @@ export function runHistoryCompaction(
 }
 
 /**
- * Run maintenance tasks on the state tree (scoped to a namespace):
- * - Confidence decay for stale nodes
- * - Archive low-confidence / inactive nodes
- * - Detect orphan nodes (no edges, not rule/concept)
+ * Reads never modify retention timestamps. A live relationship protects both
+ * endpoints. Archived edges, archived neighbors and self-links do not count.
+ * Keep the preview and write on the same SQL plan and fixed evaluation time.
  */
 export function runMaintenance(
   db: DbAdapter,
@@ -119,168 +118,55 @@ export function runMaintenance(
   dryRun: boolean = false,
 ): MaintenanceReport {
   const cfg = { ...DEFAULT_CONFIG, ...config };
-  const report: MaintenanceReport = { decayed: 0, archived: 0, orphansDetected: 0 };
-
-  // M4 + P5 + storage-01: Proportional, IDEMPOTENT, cliff-free confidence decay.
-  //
-  // A node enjoys `archiveInactiveDays` of full confidence after its last update.
-  // Once past that inactivity threshold, apply at most one decay step per
-  // maintenance run. An old database opened after months offline must never
-  // archive durable memories in its first maintenance pass.
-  const decayExponentExpr = `
-    MIN(1, CAST(julianday('now')
-         - MAX(julianday(updated_at) + @inactiveDays, julianday(IFNULL(last_decayed_at, updated_at)))
-         AS INTEGER))
-  `;
-
-  if (dryRun) {
-    const wouldDecay = db.prepare(`
-      SELECT id, confidence, updated_at, ${decayExponentExpr} AS exp
-      FROM nodes
-      WHERE namespace = @ns
-        AND archived = 0
-        AND type NOT IN ('rule', 'preference')
-        AND updated_at < strftime('%Y-%m-%dT%H:%M:%f','now', @daysAgo)
-        AND ${decayExponentExpr} >= 1
-        AND confidence > @threshold
-    `).all({
-      ns: namespace,
-      inactiveDays: cfg.archiveInactiveDays,
-      daysAgo: `-${cfg.archiveInactiveDays} days`,
-      threshold: cfg.archiveConfidenceThreshold,
-    }) as Array<{ id: string; confidence: number; updated_at: string; exp: number }>;
-
-    report.decayed = wouldDecay.length;
-
-    const graceCutoffRow = db.prepare(
-      "SELECT strftime('%Y-%m-%dT%H:%M:%f','now', @graceAgo) AS cutoff",
-    ).get({ graceAgo: `-${cfg.archiveGraceDays} days` }) as { cutoff: string };
-    const graceCutoff = graceCutoffRow.cutoff;
-
-    const archivedIds = new Set<string>();
-    // Nodes already below threshold and past grace window
-    const alreadyLow = db.prepare(`
-      SELECT id FROM nodes
-      WHERE namespace = @ns
-        AND archived = 0
-        AND type NOT IN ('rule', 'preference')
-        AND confidence < @threshold
-        AND updated_at < strftime('%Y-%m-%dT%H:%M:%f','now', @graceAgo)
-    `).all({
-      ns: namespace,
-      threshold: cfg.archiveConfidenceThreshold,
-      graceAgo: `-${cfg.archiveGraceDays} days`,
-    }) as Array<{ id: string }>;
-    for (const r of alreadyLow) archivedIds.add(r.id);
-
-    // Nodes that WOULD cross below threshold after this decay step
-    for (const row of wouldDecay) {
-      const nextConf = row.confidence * Math.pow(cfg.confidenceDecayFactor, row.exp);
-      if (nextConf < cfg.archiveConfidenceThreshold && row.updated_at < graceCutoff) {
-        archivedIds.add(row.id);
-      }
+  const params = {
+    ns: namespace, now: new Date().toISOString(),
+    factor: cfg.confidenceDecayFactor, threshold: cfg.archiveConfidenceThreshold,
+    inactive: cfg.archiveInactiveDays, grace: cfg.archiveGraceDays, orphan: cfg.orphanGraceDays,
+  };
+  const plan = `
+    WITH candidates AS (
+      SELECT n.id, n.type, n.confidence, julianday(@now) - julianday(n.updated_at) AS age,
+        (n.confidence > @threshold
+         AND julianday(@now) >= julianday(n.updated_at) + @inactive + 1
+         AND (n.last_decayed_at IS NULL OR julianday(@now) >= julianday(n.last_decayed_at) + 1)
+        ) AS decay
+      FROM nodes n
+      WHERE n.namespace = @ns AND n.archived = 0
+        AND n.type NOT IN ('rule', 'preference', 'project', 'decision')
+        AND NOT EXISTS (
+          SELECT 1 FROM edges e JOIN nodes peer ON peer.id = e.target_id
+          WHERE e.source_id = n.id AND e.namespace = @ns AND e.archived = 0
+            AND peer.namespace = @ns AND peer.archived = 0 AND peer.id <> n.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM edges e JOIN nodes peer ON peer.id = e.source_id
+          WHERE e.target_id = n.id AND e.namespace = @ns AND e.archived = 0
+            AND peer.namespace = @ns AND peer.archived = 0 AND peer.id <> n.id
+        )
+    ), scored AS (
+      SELECT *, CASE WHEN decay THEN confidence * @factor ELSE confidence END AS score
+      FROM candidates
+    ), actions AS (
+      SELECT id, score, decay, (score < @threshold AND age > @grace) AS low,
+             (type <> 'concept' AND age > @orphan) AS orphan
+      FROM scored
+    )`;
+  const execute = db.transaction(() => {
+    const report = db.prepare(`${plan}
+      SELECT count(*) FILTER (WHERE decay) AS decayed,
+             count(*) FILTER (WHERE low OR orphan) AS archived,
+             count(*) FILTER (WHERE orphan AND NOT low) AS orphansDetected
+      FROM actions`).get(params) as MaintenanceReport;
+    if (!dryRun && (report.decayed || report.archived)) {
+      db.prepare(`${plan}
+        UPDATE nodes SET confidence = a.score, archived = a.low OR a.orphan,
+          last_decayed_at = CASE WHEN a.decay THEN @now ELSE last_decayed_at END
+        FROM actions a WHERE nodes.id = a.id AND (a.decay OR a.low OR a.orphan)
+      `).run(params);
     }
-
-    const orphansDry = db.prepare(`
-      SELECT n.id FROM nodes n
-      WHERE n.namespace = @ns
-        AND n.archived = 0
-        AND n.type NOT IN ('rule', 'concept', 'preference')
-        AND NOT EXISTS (
-          SELECT 1 FROM edges e WHERE e.source_id = n.id AND e.namespace = @ns
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM edges e WHERE e.target_id = n.id AND e.namespace = @ns
-        )
-        AND n.updated_at < strftime('%Y-%m-%dT%H:%M:%f','now', @daysAgo)
-    `).all({
-      ns: namespace,
-      daysAgo: `-${cfg.orphanGraceDays} days`,
-    }) as Array<{ id: string }>;
-
-    const remainingOrphans = orphansDry.filter(o => !archivedIds.has(o.id));
-    report.orphansDetected = remainingOrphans.length;
-    report.archived = archivedIds.size + remainingOrphans.length;
     return report;
-  }
-
-  const decayStmt = db.prepare(`
-    UPDATE nodes
-    SET confidence = confidence * POWER(@factor, ${decayExponentExpr}),
-        last_decayed_at = strftime('%Y-%m-%dT%H:%M:%f','now')
-    WHERE namespace = @ns
-      AND archived = 0
-      AND type NOT IN ('rule', 'preference')
-      AND updated_at < strftime('%Y-%m-%dT%H:%M:%f','now', @daysAgo)
-      AND ${decayExponentExpr} >= 1
-      AND confidence > @threshold
-  `);
-
-  const decayResult = decayStmt.run({
-    ns: namespace,
-    factor: cfg.confidenceDecayFactor,
-    inactiveDays: cfg.archiveInactiveDays,
-    daysAgo: `-${cfg.archiveInactiveDays} days`,
-    threshold: cfg.archiveConfidenceThreshold,
   });
-  report.decayed = decayResult.changes;
-
-  // Archive low-confidence nodes — but only those that have also been inactive
-  // for archiveGraceDays.
-  const archiveStmt = db.prepare(`
-    UPDATE nodes
-    SET archived = 1
-    WHERE namespace = @ns
-      AND archived = 0
-      AND type NOT IN ('rule', 'preference')
-      AND confidence < @threshold
-      AND updated_at < strftime('%Y-%m-%dT%H:%M:%f','now', @graceAgo)
-  `);
-
-  const archiveResult = archiveStmt.run({
-    ns: namespace,
-    threshold: cfg.archiveConfidenceThreshold,
-    graceAgo: `-${cfg.archiveGraceDays} days`,
-  });
-  report.archived = archiveResult.changes;
-
-  // Two anti-joins instead of one NOT EXISTS with an OR so each subquery uses
-  // idx_edges_source / idx_edges_target.
-  const orphanStmt = db.prepare(`
-    SELECT n.id FROM nodes n
-    WHERE n.namespace = @ns
-      AND n.archived = 0
-      AND n.type NOT IN ('rule', 'concept', 'preference')
-      AND NOT EXISTS (
-        SELECT 1 FROM edges e WHERE e.source_id = n.id AND e.namespace = @ns
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM edges e WHERE e.target_id = n.id AND e.namespace = @ns
-      )
-      AND n.updated_at < strftime('%Y-%m-%dT%H:%M:%f','now', @daysAgo)
-  `);
-
-  const orphans = orphanStmt.all({
-    ns: namespace,
-    daysAgo: `-${cfg.orphanGraceDays} days`,
-  }) as Array<{ id: string }>;
-
-  report.orphansDetected = orphans.length;
-
-  if (orphans.length > 0) {
-    const archiveOrphanStmt = db.prepare(
-      'UPDATE nodes SET archived = 1 WHERE id = ? AND namespace = ?'
-    );
-    const archiveOrphans = db.transaction(() => {
-      for (const orphan of orphans) {
-        archiveOrphanStmt.run(orphan.id, namespace);
-      }
-    });
-    archiveOrphans();
-    report.archived += orphans.length;
-  }
-
-  return report;
+  return dryRun ? execute() : execute.immediate();
 }
 
 /** Get counts of active vs archived nodes (scoped to namespace) */

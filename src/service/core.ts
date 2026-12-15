@@ -72,8 +72,23 @@ export function createEngramCore(
 ): EngramCore {
   const config = loadConfig(configOverrides);
   const mainDb = initMainDb(config);
-  const vecDb = initVecDb(config);
+  let vecDb: DatabaseConnection | undefined;
+  try {
+    vecDb = initVecDb(config);
+    return buildCore(config, options, mainDb, vecDb);
+  } catch (error) {
+    vecDb?.db.close();
+    mainDb.db.close();
+    throw error;
+  }
+}
 
+function buildCore(
+  config: ReturnType<typeof loadConfig>,
+  options: CreateCoreOptions,
+  mainDb: DatabaseConnection,
+  vecDb: DatabaseConnection,
+): EngramCore {
   const ns = config.namespace;
   const eventLog = new EventLog(mainDb.db, ns);
   const stateTree = new StateTree(mainDb.db, eventLog, ns, config.maintenance.historyKeepVersions);

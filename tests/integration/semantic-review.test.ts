@@ -70,7 +70,7 @@ describe('Semantic review', () => {
     const secondId = r2.results[0]!.node_id;
 
     await core.stateTree.drainCallbacks();
-    if (!core.vectorStore.isVecEnabled) return;
+    expect(core.vectorStore.isVecEnabled).toBe(true);
     const report = runMaintenanceCycle(core, false, { dedup: true, semantic: true });
     expect(report.dedup?.clusters[0].sources[0].matched_by).toBe('semantic');
     expect(report.dedup?.merged_count).toBe(0);

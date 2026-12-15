@@ -142,15 +142,11 @@ function deleteNamespace(core: EngramCore, ns: string): NamespaceCounts {
   // Note: edges + node_history have ON DELETE CASCADE → nodes, so we must
   // pre-count BEFORE the delete chain or cascade will zero out the report.
   const mainTx = core.mainDb.db.transaction((namespace: string) => {
-    for (const t of TARGETS_MAIN) {
-      try {
-        const before = core.mainDb.db.prepare(`SELECT COUNT(*) AS n FROM ${t} WHERE namespace = ?`).get(namespace) as { n: number };
-        counts[t] = before?.n ?? 0;
-        core.mainDb.db.prepare(`DELETE FROM ${t} WHERE namespace = ?`).run(namespace);
-      } catch {
-        // Table may not exist on older schemas; skip cleanly
-      }
+    for (const table of TARGETS_MAIN) counts[table] = countRows(core.mainDb.db, table, namespace);
+    for (const table of TARGETS_MAIN) {
+      core.mainDb.db.prepare(`DELETE FROM ${table} WHERE namespace = ?`).run(namespace);
     }
+    core.mainDb.db.prepare('DELETE FROM event_heads WHERE namespace = ?').run(namespace);
   });
   mainTx.immediate(ns);
 

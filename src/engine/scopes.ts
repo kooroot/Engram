@@ -63,6 +63,13 @@ export function buildHierarchyScopes(opts: {
   return [...new Set(scopes)];
 }
 
+/** Plain names on the shared default graph refer to project nodes.
+ * A qualified project:... value always addresses a namespace. */
+export function briefScopes(defaultNamespace: string, project?: string): string[] {
+  if (!project || (defaultNamespace === 'default' && !project.startsWith('project:'))) return [defaultNamespace];
+  return buildHierarchyScopes({ project });
+}
+
 /**
  * Deterministic cache key fragment for scope isolation.
  */

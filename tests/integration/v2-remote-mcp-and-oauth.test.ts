@@ -468,6 +468,7 @@ describe('Engram v2 — Remote Streamable HTTP MCP, OAuth 2.1 & Multi-Agent Hub'
       '    read_scopes: ["global", "project:agent-hub"]',
       '    write_scopes: ["project:agent-hub"]',
     ].join('\n'));
+    fs.chmodSync(yamlPath, 0o600);
     const loaded = loadTokensFile(yamlPath);
     expect(loaded.tokens).toHaveLength(1);
     expect(loaded.tokens[0]!.agent_id).toBe('yaml-agent');

@@ -1,25 +1,13 @@
 import type { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
+import { importBundleSchema } from '../port.js';
 import type { EngramCore } from '../service.js';
 import * as svc from '../service.js';
 import { authorizeCaller } from '../policy/index.js';
 import { type AppEnv, type RouteContext } from './route-context.js';
 
-// M1: strict validation for import bundles. Caps array sizes so an
-// attacker can't send a 10M-node payload that parses before limits.
-const MAX_BUNDLE_ARRAY = 100_000;
-const bundleSchema = z.object({
-  version: z.number(),
-  namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_\-.:]+$/),
-  exported_at: z.string(),
-  nodes: z.array(z.unknown()).max(MAX_BUNDLE_ARRAY),
-  edges: z.array(z.unknown()).max(MAX_BUNDLE_ARRAY),
-  events: z.array(z.unknown()).max(MAX_BUNDLE_ARRAY),
-  history: z.array(z.unknown()).max(MAX_BUNDLE_ARRAY),
-});
-
-
+// Limit the request by bytes. The CLI and HTTP endpoints share the row validator.
 export function registerTransfer(app: Hono<AppEnv>, ctx: RouteContext): void {
   const { defaultCore, policy, resolveCore, getScopedCore, authorizeReadNamespace } = ctx;
 
@@ -36,9 +24,9 @@ export function registerTransfer(app: Hono<AppEnv>, ctx: RouteContext): void {
   });
 
   const importBodySchema = z.object({
-    bundle: bundleSchema,
+    bundle: importBundleSchema,
     strategy: z.enum(['skip', 'overwrite', 'merge', 'reassign']).optional(),
-    targetNamespace: z.string().max(64).optional(),
+    targetNamespace: z.string().min(1).max(64).optional(),
   });
 
   app.post('/api/import',

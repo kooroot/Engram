@@ -116,24 +116,25 @@ describe('P0 Audit Fixes (Security + Data Integrity + Privacy)', () => {
       const roHeaders = { authorization: `Bearer ${ALPHA_RO}` };
 
       // 1. Cross-namespace REST GET routes must all return 403 SCOPE_DENIED
-      const blockedPaths = [
-        `/api/export?namespace=project:secret`,
-        `/api/nodes?namespace=project:secret`,
-        `/api/nodes/${secretNode}?namespace=project:secret`,
-        `/api/edges/${secretNode}?namespace=project:secret`,
-        `/api/search?q=Launch&namespace=project:secret`,
-        `/api/events?namespace=project:secret`,
-        `/api/history/${secretNode}?namespace=project:secret`,
-        `/api/status?namespace=project:secret`,
-        `/api/usage?namespace=project:secret`,
-      ];
-      for (const p of blockedPaths) {
+      // Discover every registered GET route, including future additions and routes
+      // with multiple pieces of middleware. Public health and the filtered
+      // namespace catalog have separate assertions below.
+      const paths = new Set(app.routes
+        .filter(route => route.method === 'GET' && route.path.startsWith('/api/'))
+        .map(route => route.path));
+      expect(paths.has('/api/nodes/:id')).toBe(true);
+      expect(paths.has('/api/handoff/:taskId')).toBe(true);
+      for (const route of paths) {
+        if (route === '/api/health' || route === '/api/namespaces') continue;
+        const concrete = route.replace(/:[^/]+/g, secretNode);
+        const p = concrete + '?namespace=project:secret&q=Launch';
         const res = await fetch(`${srv.baseUrl}${p}`, { headers: roHeaders });
         expect(res.status, `Expected 403 on ${p}`).toBe(403);
         const body = await res.json() as { error: string };
         expect(body.error).toBe('SCOPE_DENIED');
       }
 
+      expect((await fetch(`${srv.baseUrl}/api/health`)).status).toBe(200);
       // 2. Authorized namespace GET routes succeed
       expect((await fetch(`${srv.baseUrl}/api/nodes?namespace=project:alpha`, { headers: roHeaders })).status).toBe(200);
       expect((await fetch(`${srv.baseUrl}/api/nodes/${alphaNode}?namespace=project:alpha`, { headers: roHeaders })).status).toBe(200);

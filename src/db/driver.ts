@@ -22,6 +22,7 @@ export interface RunResult {
 export interface DbStatement {
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
+  iterate(...params: unknown[]): IterableIterator<unknown>;
   run(...params: unknown[]): RunResult;
 }
 
@@ -171,6 +172,7 @@ abstract class SqliteTransactions {
 interface RawBunStatement {
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
+  iterate(...params: unknown[]): IterableIterator<unknown>;
   run(...params: unknown[]): { changes: number; lastInsertRowid: number | bigint };
   finalize?: () => void;
 }
@@ -206,6 +208,9 @@ class BunSqliteAdapter extends SqliteTransactions implements DbAdapter {
       },
       all(...params: unknown[]): unknown[] {
         return stmt.all(...params);
+      },
+      iterate(...params: unknown[]) {
+        return stmt.iterate(...params);
       },
       run(...params: unknown[]): RunResult {
         const res = stmt.run(...params);
@@ -261,6 +266,7 @@ class BunSqliteAdapter extends SqliteTransactions implements DbAdapter {
 interface RawNodeStatement {
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
+  iterate(...params: unknown[]): IterableIterator<unknown>;
   run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
 }
 
@@ -306,6 +312,13 @@ class NodeSqliteAdapter extends SqliteTransactions implements DbAdapter {
       all(...params: unknown[]): unknown[] {
         try {
           return stmt.all(...params);
+        } catch (err) {
+          normalizeNodeSqliteError(err);
+        }
+      },
+      *iterate(...params: unknown[]) {
+        try {
+          yield* stmt.iterate(...params);
         } catch (err) {
           normalizeNodeSqliteError(err);
         }

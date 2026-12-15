@@ -1,6 +1,6 @@
 {
   "name": "@kooroot/engram",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "AI-native persistent multi-agent memory hub — knowledge graph, Remote Streamable HTTP MCP, Effect v4 service layer, CLI + REST.",
   "type": "module",
   "main": "dist/public.js",
@@ -41,6 +41,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
@@ -88,6 +89,7 @@
     "@clack/prompts": "^1.2.0",
     "@hono/node-server": "^1.19.13",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@streamparser/json": "0.0.26",
     "chalk": "^5.6.2",
     "commander": "^14.0.3",
     "effect": "^4.2.1",

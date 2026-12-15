@@ -5,6 +5,7 @@
  * inside a Bun + Effect v4 monorepo (no CLI side effects).
  */
 export { ENGRAM_VERSION } from './version.js';
+export { VersionConflictError } from './db/state-tree.js';
 
 // Core service & operations
 export {
@@ -55,6 +56,7 @@ export type {
 
 // Config
 export { loadConfig } from './config/index.js';
+export { autoLoadEngramEnv, loadEnvFile } from './config/load-env-file.js';
 export type { Config, ConfigOverrides } from './config/index.js';
 
 // Storage driver & repositories

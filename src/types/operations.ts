@@ -10,6 +10,7 @@ export type CreateNodeOp = {
 export type UpdateNodeOp = {
   op: 'update';
   node_id: string;
+  expected_version?: number;
   set?: Record<string, unknown>;
   unset?: string[];
   name?: string;
@@ -20,11 +21,13 @@ export type UpdateNodeOp = {
 export type DeleteNodeOp = {
   op: 'delete';
   node_id: string;
+  expected_version?: number;
 };
 
 export type UnarchiveNodeOp = {
   op: 'unarchive';
   node_id: string;
+  expected_version?: number;
   confidence?: number;
 };
 

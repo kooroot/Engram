@@ -39,6 +39,30 @@ afterEach(async () => {
 });
 
 describe('durable memory', () => {
+  it('round trips a stored blank name without silently renaming or dropping it', () => {
+    const c = open('empty');
+    const id = create(c, 'stored');
+    c.db.prepare("UPDATE nodes SET name = '' WHERE id = ?").run(id);
+    const exported = exportNamespace(c);
+    const restored = open('empty-target');
+    expect(importBundle(restored, exported).importedNodes).toBe(1);
+    expect(restored.stateTree.getNode(id)?.name).toBe('');
+  });
+
+  it('round trips a namespace with over 100,000 events and verifies the full chain', () => {
+    const c = open('large');
+    const event = c.eventLog.append({ type: 'action', content: { a: 1 }, source: 'agent', agent_id: 'author' });
+    const bundle = exportNamespace(c);
+    bundle.events = Array.from({ length: 100_001 }, (_, i) => ({ ...event, id: i + 1 }));
+    expect(importBundle(c, bundle).importedEvents).toBe(100_000);
+    const restored = open('large-target');
+    const exported = exportNamespace(c);
+    expect(exported.events).toHaveLength(100_001);
+    expect(importBundle(restored, exported).importedEvents).toBe(100_001);
+    expect(restored.eventLog.verifyIntegrity().valid).toBe(true);
+    expect(restored.eventLog.queryRecent(1)[0]?.agent_id).toBe('author');
+  }, 60_000);
+
   it('preserves distinct names, decisions and instructions on write and during maintenance', () => {
     const c = open('names');
     for (const [type, a, b] of [
@@ -135,7 +159,7 @@ describe('vector consistency', () => {
   it('discards late responses for deleted and superseded nodes', async () => {
     const p = new LocalEmbeddingProvider(64);
     const c = open('async', p);
-    if (!c.vectorStore.isVecEnabled) return;
+    expect(c.vectorStore.isVecEnabled).toBe(true);
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const batch = p.embedBatch.bind(p);
@@ -157,7 +181,7 @@ describe('vector consistency', () => {
   it('leaves an existing vector intact if the new vector is invalid', async () => {
     const p = new LocalEmbeddingProvider(64);
     const c = open('replace', p);
-    if (!c.vectorStore.isVecEnabled) return;
+    expect(c.vectorStore.isVecEnabled).toBe(true);
     const id = create(c, 'old');
     await c.stateTree.drainCallbacks();
     p.embedBatch = async () => [[1, 2]];
@@ -170,7 +194,7 @@ describe('vector consistency', () => {
     const c = open('source');
     const id = create(c, 'first');
     const target = open('target', new LocalEmbeddingProvider(64));
-    if (!target.vectorStore.isVecEnabled) return;
+    expect(target.vectorStore.isVecEnabled).toBe(true);
     const bundle = exportNamespace(c);
     const apply = async () => {
       importBundle(target, bundle, { conflictStrategy: 'overwrite' });

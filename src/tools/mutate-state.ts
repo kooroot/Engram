@@ -19,6 +19,8 @@ const mutateInputSchema = {
   properties: propertiesSchema.describe('(flat create) Properties'),
   summary: z.string().max(2000).optional().describe('(flat create/update) Summary'),
   confidence: z.number().min(0).max(1).optional().describe('(flat) Confidence'),
+  expected_version: z.number().int().positive().optional()
+    .describe('For update/delete/unarchive, use the version read from query_engram. A mismatch rejects the entire batch.'),
   node_id: z.string().max(128).optional().describe('(flat update/delete/unarchive) Target node id'),
   set: propertiesSchema.describe('(flat update) Properties to set'),
   unset: z.array(z.string().max(128)).max(100).optional().describe('(flat update) Properties to remove'),

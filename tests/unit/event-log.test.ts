@@ -81,6 +81,25 @@ describe('EventLog', () => {
     }).not.toThrow();
   });
 
+  it('detects a missing tail even if it was the only row and refuses to append over it', () => {
+    eventLog.append({ type: 'system', source: 'agent', content: {} });
+    db.exec('DELETE FROM events');
+    const reopened = new EventLog(db);
+    expect(reopened.verifyIntegrity()).toEqual({ valid: false, brokenAt: 1 });
+    expect(() => reopened.append({ type: 'system', source: 'agent', content: {} })).toThrow(/tail/i);
+  });
+
+  for (const change of ["timestamp='edited'", "type='query'", "source='user'", "session_id='other'",
+    "state_ref='[]'", "agent_id='other'", "role='other'", "task_id='other'", "namespace='other'"]) {
+    it('authenticates event metadata including ' + change, () => {
+      eventLog.append({ type: 'observation', source: 'agent', content: { fact: 'x' } });
+      eventLog.append({ type: 'action', source: 'agent', content: {} });
+      db.exec('DROP TRIGGER events_immutable_update');
+      db.exec('UPDATE events SET ' + change + ' WHERE id = 1');
+      expect(new EventLog(db).verifyIntegrity().valid).toBe(false);
+    });
+  }
+
   it('should maintain checksum chain integrity', () => {
     eventLog.append({ type: 'observation', source: 'user', content: { step: 1 } });
     eventLog.append({ type: 'action', source: 'agent', content: { step: 2 } });

@@ -3,7 +3,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from '../config/index.js';
 import { openDatabase, type DbAdapter } from './driver.js';
-import { log } from '../logger.js';
 
 export type { DbAdapter, DbStatement, DbTransaction, RunResult } from './driver.js';
 export { openDatabase, getSqliteDriverInfo } from './driver.js';
@@ -88,62 +87,28 @@ function withBusyRetry<T>(fn: () => T, maxAttempts = 12): T {
   }
 }
 
+/** Reject unknown schemas before changing journal mode or writing any rows. */
+export function knownMigrations(db: DbAdapter, files: readonly string[]): Set<string> {
+  const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_migrations'").get();
+  if (!exists) return new Set();
+  const applied = new Set((db.prepare('SELECT name FROM _migrations').all() as { name: string }[]).map(r => r.name));
+  const unknown = [...applied].filter(name => !files.includes(name));
+  if (unknown.length) {
+    throw new Error(`Database contains unknown migrations (${unknown.join(', ')}). Upgrade Engram before writing.`);
+  }
+  return applied;
+}
+
 function runMigrations(db: DbAdapter, migrationFiles: readonly string[]): void {
   const dir = fs.existsSync(MIGRATIONS_DIR)
     ? MIGRATIONS_DIR
     : path.join(__dirname, '..', '..', 'src', 'db', 'migrations');
-
-  // Fast read-only path: if `_migrations` already records every expected file,
-  // skip taking a write lock altogether (keeps short-lived hook processes fast).
-  try {
-    const hasTable = db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_migrations'")
-      .get();
-    if (hasTable) {
-      const appliedFast = new Set(
-        (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>)
-          .map(r => r.name),
-      );
-      // periphery-19: warn if the DB contains migrations newer/unknown to this binary
-      const known = new Set<string>(migrationFiles);
-      const unknown = [...appliedFast].filter(n => !known.has(n));
-      if (unknown.length > 0) {
-        log.error('db_unknown_migrations', {
-          unknown,
-          hint: 'This database was opened by a newer Engram version. Upgrade this binary before writing.',
-        });
-        throw new Error(
-          `Database contains unknown migrations (${unknown.join(', ')}). ` +
-          'Refusing to open it with an older Engram binary.'
-        );
-      }
-      if (migrationFiles.every(f => appliedFast.has(f))) {
-        return;
-      }
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.startsWith('Database contains unknown migrations')) {
-      throw err;
-    }
-    // A missing/unreadable migration table is handled by the locked path.
-  }
-
   // Serialized, atomic migration execution: BEGIN IMMEDIATE prevents concurrent
   // cold-start processes from interleaving DDL (e.g. 008 table rebuild vs 013 ALTER),
   // and rolls back cleanly if any statement fails mid-migration.
   const applyAll = db.transaction(() => {
     ensureMigrationTable(db);
-    const applied = new Set(
-      (db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>)
-        .map(r => r.name),
-    );
-    const unknown = [...applied].filter(name => !migrationFiles.includes(name));
-    if (unknown.length > 0) {
-      throw new Error(
-        `Database contains unknown migrations (${unknown.join(', ')}). ` +
-        'Refusing to open it with an older Engram binary.'
-      );
-    }
+    const applied = knownMigrations(db, migrationFiles);
     const insertMigration = db.prepare('INSERT INTO _migrations (name) VALUES (?)');
 
     for (const file of migrationFiles) {
@@ -190,75 +155,56 @@ function ensurePlannerStats(db: DbAdapter): void {
   }
 }
 
-export function initMainDb(config: Config): DatabaseConnection {
-  const dbPath = path.join(config.dataDir, config.dbFilename);
-
+function initDatabase(config: Config, kind: 'main' | 'vector'): DatabaseConnection {
+  const main = kind === 'main';
+  const filename = main ? config.dbFilename : config.vecDbFilename;
+  const files = main ? MAIN_MIGRATIONS : VEC_MIGRATIONS;
+  const dbPath = path.join(config.dataDir, filename);
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(config.dataDir, 0o700); } catch { /* best-effort on non-POSIX filesystems */ }
-
+  const existing = fs.lstatSync(dbPath, { throwIfNoEntry: false });
+  if (existing && (!existing.isFile() || existing.nlink !== 1)) {
+    throw new Error(`Expected a regular, unlinked SQLite file: ${dbPath}`);
+  }
+  // SQLite otherwise creates a new database with the process umask, which
+  // can expose it briefly when the containing directory is shared.
+  if (!existing) {
+    try {
+      fs.closeSync(fs.openSync(dbPath, 'wx', 0o600));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+  }
   const db = openDatabase(dbPath);
-  // periphery-16: keep memory DB files owner-only on POSIX
-  try { fs.chmodSync(dbPath, 0o600); } catch { /* best-effort */ }
+  try {
+    db.pragma('busy_timeout = 10000');
+    const applied = withBusyRetry(() => knownMigrations(db, files));
+    if (process.platform !== 'win32') fs.chmodSync(dbPath, 0o600);
+    withBusyRetry(() => db.pragma('journal_mode = WAL'));
+    db.pragma('synchronous = NORMAL');
+    if (main) db.pragma('foreign_keys = ON');
+    // Lazy 64 MiB page cache and 256 MiB mapping keep short-lived hooks cheap.
+    db.pragma('cache_size = -65536');
+    db.pragma('mmap_size = 268435456');
+    db.pragma('temp_store = MEMORY');
+    if (files.some(file => !applied.has(file))) runMigrations(db, files);
+    if (main) ensurePlannerStats(db);
+    return {
+      db,
+      close() {
+        try { db.pragma('optimize'); } catch { /* best-effort */ }
+        db.close();
+      },
+    };
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+}
 
-  // busy_timeout MUST be set before journal_mode = WAL so concurrent cold starts wait cleanly.
-  db.pragma('busy_timeout = 10000');
-  withBusyRetry(() => db.pragma('journal_mode = WAL'));
-  db.pragma('synchronous = NORMAL');
-  db.pragma('foreign_keys = ON');
-  // Read-path tuning. The hot path (get_context on every SessionStart /
-  // UserPromptSubmit hook) is short-lived and read-heavy:
-  //   cache_size  negative = KiB ceiling; 64 MB comfortably holds the working
-  //               set of a single-user memory store. Allocated lazily, so
-  //               short-lived hook processes that touch a few pages stay small.
-  //   mmap_size   memory-map the DB file (256 MB) so reads skip the read()
-  //               syscall + page copy — the whole DB maps for typical sizes.
-  //   temp_store  keep temp b-trees (FTS rank sorts, dedup GROUP BY) in RAM.
-  db.pragma('cache_size = -65536');
-  db.pragma('mmap_size = 268435456');
-  db.pragma('temp_store = MEMORY');
-
-  runMigrations(db, MAIN_MIGRATIONS);
-
-  ensurePlannerStats(db);
-
-  return {
-    db,
-    close() {
-      // Refresh planner stats for tables this connection materially changed.
-      // Cheap no-op when nothing changed (e.g. read-only hook processes).
-      try { db.pragma('optimize'); } catch { /* best-effort */ }
-      db.close();
-    },
-  };
+export function initMainDb(config: Config): DatabaseConnection {
+  return initDatabase(config, 'main');
 }
 
 export function initVecDb(config: Config): DatabaseConnection {
-  const dbPath = path.join(config.dataDir, config.vecDbFilename);
-
-  fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(config.dataDir, 0o700); } catch { /* best-effort on non-POSIX filesystems */ }
-
-  const db = openDatabase(dbPath);
-  // periphery-16: keep memory DB files owner-only on POSIX
-  try { fs.chmodSync(dbPath, 0o600); } catch { /* best-effort */ }
-
-  db.pragma('busy_timeout = 10000');
-  withBusyRetry(() => db.pragma('journal_mode = WAL'));
-  db.pragma('synchronous = NORMAL');
-  // Same read-path tuning as the main DB. Vector KNN scans benefit especially
-  // from mmap (no per-page read() syscall). No foreign_keys pragma here —
-  // the vec0 virtual table has no FK relationships to enforce.
-  db.pragma('cache_size = -65536');
-  db.pragma('mmap_size = 268435456');
-  db.pragma('temp_store = MEMORY');
-
-  runMigrations(db, VEC_MIGRATIONS);
-
-  return {
-    db,
-    close() {
-      try { db.pragma('optimize'); } catch { /* best-effort */ }
-      db.close();
-    },
-  };
+  return initDatabase(config, 'vector');
 }

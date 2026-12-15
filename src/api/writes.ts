@@ -1,3 +1,4 @@
+import { READ_SCOPE_REGEX } from '../tools/context.js';
 import { EVENT_TYPES } from '../types/event.js';
 import type { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -165,10 +166,10 @@ export function registerWrites(app: Hono<AppEnv>, ctx: RouteContext): void {
     const caller = c.get('caller');
     const taskId = c.req.param('taskId');
     const limit = safeInt(c.req.query('limit'), 10);
-    const nsQuery = c.req.query('namespace');
-    const scopes = nsQuery
-      ? [nsQuery]
-      : (caller.readScopes.length > 0 ? [...caller.readScopes] : [defaultCore.config.namespace]);
+    const scopes = c.req.queries('read_scopes') ?? [resolveCore(c).config.namespace];
+    if (!scopes.length || scopes.length > 16 || scopes.some(s => s.length > 64 || !READ_SCOPE_REGEX.test(s))) {
+      return c.json({ error: 'Invalid read scopes' }, 400);
+    }
 
     await authorizeCaller(policy, caller, 'engram_handoff_pack', {
       mode: 'read',

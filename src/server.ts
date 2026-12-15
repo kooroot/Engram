@@ -9,6 +9,7 @@ import {
   type CallerContext,
   type PolicyHookService,
 } from './policy/index.js';
+import { readEngramEnv } from './config/load-env-file.js';
 import { ENGRAM_VERSION } from './version.js';
 
 export interface EngramServer {
@@ -49,7 +50,9 @@ export function buildServerInstructions(hasSemanticSearch: boolean): string {
 ## Principles
 
 - At session start, call \`engram_context_brief\` (or \`get_context\`) to load rules, project decisions, and active handoffs.
-- Prefer updating existing nodes over creating duplicates.
+- Reads select one namespace by default. Request multiple authorized namespaces explicitly with \`read_scopes\`.
+- For a shared default graph, pass the project name or node ID to \`engram_context_brief\`. Use \`project:NAME\` for a project namespace.
+- Update existing nodes using \`expected_version\` from \`query_engram\`. On \`VERSION_CONFLICT\` re-read and reconcile the change.
 - Pass \`idempotency_key\` on write calls over Remote MCP so network retries never duplicate mutations.
 - Use \`engram_handoff_pack\` when transferring work between agents/roles.`;
 }
@@ -103,7 +106,7 @@ export function createEngramServer(
 ): EngramServer {
   // Reuse the shared core factory — embedding, vec, auto-embed hook all handled there
   const core = createEngramCore(config, { embeddingProvider: options.embeddingProvider });
-  const caller = options.caller ?? createLocalCallerContext(core.config.namespace);
+  const caller = options.caller ?? createLocalCallerContext(core.config.namespace, readEngramEnv(core.config.dataDir));
   const mcpServer = createMcpServerForCaller(core, caller, {
     policy: options.policy,
     extraModules: options.extraModules,

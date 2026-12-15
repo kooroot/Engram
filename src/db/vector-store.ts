@@ -1,3 +1,4 @@
+import { scopeWhere } from './scopes.js';
 import type { DbAdapter, DbStatement } from './driver.js';
 import { ulid } from 'ulid';
 
@@ -302,19 +303,9 @@ export class VectorStore {
         args.push(params.sourceType);
       }
       if (!isWildcard) {
-        const clauses: string[] = [];
-        for (const scope of nsList) {
-          if (scope.endsWith('*')) {
-            const prefix = scope.slice(0, -1)
-              .replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
-            clauses.push(`e.namespace LIKE ? ESCAPE '\\'`);
-            args.push(`${prefix}%`);
-          } else {
-            clauses.push('e.namespace = ?');
-            args.push(scope);
-          }
-        }
-        whereParts.push(`(${clauses.join(' OR ')})`);
+        const { clause, params } = scopeWhere(nsList, 'e.namespace');
+        whereParts.push(clause);
+        args.push(...params);
       }
       args.push(limit);
 

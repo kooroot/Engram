@@ -169,8 +169,15 @@ describe('P2 Hardening, Storage Polish & DX', () => {
       });
       expect(res.status).toBe(200);
       const body = await res.json() as { handoffs: Array<{ namespace: string }>; count: number };
-      expect(body.count).toBe(2);
-      expect(body.handoffs.map(h => h.namespace).sort()).toEqual(['project:alpha', 'project:beta']);
+      expect(body.count).toBe(1);
+      expect(body.handoffs.map(h => h.namespace)).toEqual(['project:alpha']);
+      const headers = { authorization: `Bearer ${TOK}` };
+      const multi = await app.request('/api/handoff/T-WILD?read_scopes=project:*', { headers });
+      expect(multi.status).toBe(200);
+      const { handoffs } = await multi.json() as typeof body;
+      expect(handoffs.map(h => h.namespace).sort()).toEqual(['project:alpha', 'project:beta']);
+      expect((await app.request('/api/handoff/T-WILD?read_scopes=team:*', { headers })).status).toBe(403);
+      expect((await app.request('/api/handoff/T-WILD?read_scopes=%20', { headers })).status).toBe(400);
     } finally {
       await core.closeAsync();
     }

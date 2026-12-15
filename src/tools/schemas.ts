@@ -31,8 +31,8 @@ function batch<T extends z.ZodTypeAny>(operation: T) {
 
 const createOp = z.object({
   op: z.literal('create'),
-  type: z.string().max(64).describe('Node type (person, project, concept, rule, fact)'),
-  name: z.string().max(512).describe('Canonical name of the entity'),
+  type: z.string().max(64).regex(/\S/, 'type must not be blank').describe('Node type (person, project, concept, rule, fact)'),
+  name: z.string().max(512).regex(/\S/, 'name must not be blank').describe('Canonical name of the entity'),
   properties: propertiesSchema.describe('Key-value attributes'),
   summary: z.string().max(2000).optional().describe('Compact text summary for context injection'),
   confidence: z.number().min(0).max(1).optional().describe('Confidence score (0-1)'),
@@ -41,9 +41,10 @@ const createOp = z.object({
 const updateOp = z.object({
   op: z.literal('update'),
   node_id: z.string().min(1).max(128).describe('ID of the node to update'),
+  expected_version: z.number().int().positive().optional().describe('Reject if the stored version has changed'),
   set: propertiesSchema.describe('Properties to set or merge'),
   unset: z.array(z.string().max(128)).max(100).optional().describe('Property keys to remove'),
-  name: z.string().max(512).optional().describe('New name'),
+  name: z.string().max(512).regex(/\S/, 'name must not be blank').optional().describe('New name'),
   summary: z.string().max(2000).optional().describe('Updated summary'),
   confidence: z.number().min(0).max(1).optional().describe('Updated confidence'),
 });
@@ -51,11 +52,13 @@ const updateOp = z.object({
 const deleteOp = z.object({
   op: z.literal('delete'),
   node_id: z.string().min(1).max(128).describe('ID of the node to delete'),
+  expected_version: z.number().int().positive().optional().describe('Reject if the stored version has changed'),
 });
 
 const unarchiveOp = z.object({
   op: z.literal('unarchive'),
   node_id: z.string().min(1).max(128).describe('ID of the archived node to restore'),
+  expected_version: z.number().int().positive().optional().describe('Reject if the stored version has changed'),
   confidence: z.number().min(0.3).max(1).optional()
     .describe('Restored confidence floor (default 0.5)'),
 });
@@ -67,7 +70,7 @@ export const mutationBatch = batch(opSchema);
 const createLinkOp = z.object({
   op: z.literal('create'),
   source_id: z.string().min(1).max(128).describe('Source node ID'),
-  predicate: z.string().max(128).describe('Relationship type (e.g., works_on, knows, is_a)'),
+  predicate: z.string().max(128).regex(/\S/, 'predicate must not be blank').describe('Relationship type (e.g., works_on, knows, is_a)'),
   target_id: z.string().min(1).max(128).describe('Target node ID'),
   properties: propertiesSchema.describe('Edge metadata'),
   confidence: z.number().min(0).max(1).optional(),
@@ -77,7 +80,7 @@ const updateLinkOp = z.object({
   op: z.literal('update'),
   edge_id: z.string().min(1).max(128).optional().describe('Edge ID (alternative to triplet)'),
   source_id: z.string().min(1).max(128).optional(),
-  predicate: z.string().max(128).optional(),
+  predicate: z.string().max(128).regex(/\S/, 'predicate must not be blank').optional(),
   target_id: z.string().min(1).max(128).optional(),
   set: propertiesSchema.describe('Properties to merge'),
   confidence: z.number().min(0).max(1).optional(),
@@ -87,7 +90,7 @@ const deleteLinkOp = z.object({
   op: z.literal('delete'),
   edge_id: z.string().min(1).max(128).optional(),
   source_id: z.string().min(1).max(128).optional(),
-  predicate: z.string().max(128).optional(),
+  predicate: z.string().max(128).regex(/\S/, 'predicate must not be blank').optional(),
   target_id: z.string().min(1).max(128).optional(),
 });
 

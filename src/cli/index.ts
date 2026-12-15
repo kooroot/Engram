@@ -1,3 +1,4 @@
+import { loadConfig } from '../config/index.js';
 import { Command, Option } from 'commander';
 import { execFileSync } from 'node:child_process';
 import { createEngramCore, type EngramCore } from '../service.js';
@@ -55,6 +56,8 @@ export function registerCLICommands(program: Command): void {
 
   const ns = () => (program.opts() as { namespace?: string }).namespace;
 
+  const fileConfig = () => loadConfig({ namespace: ns() });
+
   // ─── onboard ─────────────────────────────────────
 
   program
@@ -72,19 +75,19 @@ export function registerCLICommands(program: Command): void {
     .description('Create a snapshot of the engram DB (auto-prunes oldest beyond --keep)')
     .option('-l, --label <label>', 'Human-readable label appended to the backup folder name')
     .option('-k, --keep <n>', 'Keep newest N backups (default 5; or set ENGRAM_BACKUP_KEEP env var)')
-    .action((opts: { label?: string; keep?: string }) => withCore(async (core) => {
-      const { runBackup } = await import('./backup.js');
-      const keep = opts.keep ? Number(opts.keep) : undefined;
-      runBackup(core, { label: opts.label, keep });
-    }, ns())());
+    .action(async (opts: { label?: string; keep?: string }) => {
+      const { createBackup, parseKeep } = await import('./backup.js');
+      const keep = opts.keep === undefined ? undefined : parseKeep(opts.keep);
+      createBackup({ config: fileConfig() }, { label: opts.label, keep });
+    });
 
   program
     .command('backups')
     .description('List all backups for the current data directory')
-    .action(() => withCore(async (core) => {
+    .action(async () => {
       const { runListBackups } = await import('./backup.js');
-      runListBackups(core);
-    }, ns())());
+      runListBackups({ config: fileConfig() });
+    });
 
   program
     .command('restore [id]')
@@ -93,12 +96,12 @@ export function registerCLICommands(program: Command): void {
     .option('-y, --yes', 'Skip confirmation prompt', false)
     .option('--no-safety-backup', "Don't create a safety backup of current state before restoring (DANGEROUS)")
     .option('--force', 'Override live-process open-connection guard (DANGEROUS)', false)
-    .action((id: string | undefined, opts: { latest?: boolean; yes?: boolean; safetyBackup?: boolean; force?: boolean }) => withCore(async (core) => {
+    .action(async (id: string | undefined, opts: { latest?: boolean; yes?: boolean; safetyBackup?: boolean; force?: boolean }) => {
       const { runRestore } = await import('./restore.js');
       // commander turns --no-safety-backup into safetyBackup=false (default true)
       const noSafety = opts.safetyBackup === false;
-      await runRestore(core, { id, latest: opts.latest, yes: opts.yes, noSafetyBackup: noSafety, force: Boolean(opts.force) });
-    }, ns())());
+      await runRestore({ config: fileConfig() }, { id, latest: opts.latest, yes: opts.yes, noSafetyBackup: noSafety, force: Boolean(opts.force) });
+    });
 
   // ─── reset ───────────────────────────────────────
 
@@ -293,12 +296,14 @@ export function registerCLICommands(program: Command): void {
       const entities = opts.entities
         ? opts.entities.split(',').map((s: string) => s.trim()).filter(Boolean)
         : undefined;
-      const context = await svc.getContext(core, {
-        topic,
-        entities,
-        maxTokens: safeInt(opts.maxTokens, 2000),
-        strategy: opts.strategy as svc.ContextStrategy,
-      });
+      const maxTokens = safeInt(opts.maxTokens, 2000);
+      const context = opts.hookFormat === 'SessionStart'
+        ? svc.getContextBrief(core, {
+          project: core.config.namespace.startsWith('project:')
+            ? core.config.namespace : core.stateTree.getProjectByCwd(process.cwd())?.id ?? topic,
+          readScopes: [core.config.namespace], maxTokens,
+        })
+        : await svc.getContext(core, { topic, entities, maxTokens, strategy: opts.strategy as svc.ContextStrategy });
       if (opts.hookFormat) {
         // Use exact-match against the service sentinel rather than substring,
         // so a legitimate context that happens to mention "No relevant context"
@@ -499,14 +504,12 @@ export function registerCLICommands(program: Command): void {
     .option('--no-archived', 'Exclude archived nodes')
     .option('--no-events', 'Exclude event log')
     .option('--no-history', 'Exclude node history')
-    .action((opts) => withCore((core) => {
-      const bundle = svc.exportNamespace(core, {
-        includeArchived: opts.archived,
-        includeEvents: opts.events,
-        includeHistory: opts.history,
+    .action(async (opts) => {
+      const { exportToStdout } = await import('./transfer.js');
+      await exportToStdout(fileConfig(), {
+        includeArchived: opts.archived, includeEvents: opts.events, includeHistory: opts.history,
       });
-      console.log(JSON.stringify(bundle, null, 2));
-    }, ns())());
+    });
 
   // ─── import ──────────────────────────────────────
 
@@ -516,17 +519,9 @@ export function registerCLICommands(program: Command): void {
     .option('--target <ns>', 'Override target namespace (default: bundle.namespace)')
     .addOption(new Option('--strategy <s>', 'Conflict strategy').choices(['skip', 'overwrite', 'merge', 'reassign']).default('skip'))
     .action(async (file, opts) => {
-      const fs = await import('node:fs');
-      const raw = fs.readFileSync(file, 'utf-8');
-      const bundle = JSON.parse(raw);
-      const targetNs = opts.target ?? bundle.namespace;
-      await withCore((core) => {
-        const result = svc.importBundle(core, bundle, {
-          targetNamespace: opts.target,
-          conflictStrategy: opts.strategy,
-        });
-        console.log(JSON.stringify(result, null, 2));
-      }, targetNs)();
+      const { importFile } = await import('./transfer.js');
+      const result = await importFile(file, { targetNamespace: opts.target, conflictStrategy: opts.strategy });
+      console.log(JSON.stringify(result, null, 2));
     });
 
   // ─── serve ───────────────────────────────────────
@@ -538,7 +533,7 @@ export function registerCLICommands(program: Command): void {
     .option('--host <host>', 'Host to bind', '127.0.0.1')
     .option('--tokens <path>', 'Path to tokens.yaml for per-agent auth & OAuth clients')
     .option('--public-url <url>', 'Public HTTPS origin advertised in OAuth 2.1 metadata')
-    .option('--allowed-hosts <hosts>', 'Comma-separated Host headers accepted by the server')
+    .option('--allowed-hosts <hosts>', 'Comma-separated host names or exact host:port entries (bracket IPv6)')
     .option('--stateless', 'Force stateless Streamable HTTP MCP mode', false)
     .option('--allow-unauthenticated', 'Allow binding a non-loopback host without auth (DANGEROUS)', false)
     .action(async (opts) => {
@@ -564,26 +559,30 @@ export function registerCLICommands(program: Command): void {
       }
       const port = parseInt(opts.port, 10);
 
-      const logBanner = () => {
-        console.log(`Engram server listening on http://${opts.host}:${port}`);
+      const logBanner = (boundPort: number) => {
+        const displayHost = opts.host.includes(':') ? `[${opts.host}]` : opts.host;
+        console.log(`Engram server listening on http://${displayHost}:${boundPort}`);
         console.log(`  namespace (default): ${core.config.namespace}`);
         console.log(`  MCP  POST/GET/DELETE /mcp  (Streamable HTTP)`);
         console.log(`  Auth GET  /.well-known/oauth-authorization-server`);
         console.log(`  REST GET  /api/health, /api/status, /api/usage, /api/nodes, /api/search, /api/events`);
         console.log(`  REST POST /api/context, /api/brief, /api/mutate, /api/link, /api/log, /api/handoff, /api/pin-rule`);
-        console.log(`  (all endpoints accept ?namespace=xyz or X-Engram-Namespace header)`);
+        console.log('  Select memory with X-Engram-Namespace (REST also accepts ?namespace=xyz)');
         if (opts.host === '0.0.0.0' || opts.host === '::') {
-          console.log(`  allowed hosts: ${opts.allowedHosts ?? opts.publicUrl ?? 'loopback only — pass --allowed-hosts'}`);
+          const extra = opts.allowedHosts ?? process.env.ENGRAM_ALLOWED_HOSTS;
+          const publicUrl = opts.publicUrl ?? process.env.ENGRAM_PUBLIC_URL;
+          const hosts = ['loopback', extra, publicUrl && new URL(publicUrl).host].filter(Boolean);
+          console.log(`  allowed hosts: ${hosts.join(', ')}`);
         }
       };
 
       const bunGlobal = (globalThis as {
-        Bun?: { serve: (o: { fetch: typeof app.fetch; port: number; hostname: string }) => { stop: () => void } };
+        Bun?: { serve: (o: { fetch: typeof app.fetch; port: number; hostname: string }) => { port: number; stop: () => void } };
       }).Bun;
 
       if (bunGlobal?.serve) {
         const server = bunGlobal.serve({ fetch: app.fetch, port, hostname: opts.host });
-        logBanner();
+        logBanner(server.port);
         const shutdown = async () => {
           server.stop();
           await core.closeAsync();
@@ -593,7 +592,7 @@ export function registerCLICommands(program: Command): void {
         process.on('SIGTERM', shutdown);
       } else {
         const { serve } = await import('@hono/node-server');
-        const server = serve({ fetch: app.fetch, port, hostname: opts.host }, logBanner);
+        const server = serve({ fetch: app.fetch, port, hostname: opts.host }, info => logBanner(info.port));
         const shutdown = async () => {
           server.close();
           await core.closeAsync();

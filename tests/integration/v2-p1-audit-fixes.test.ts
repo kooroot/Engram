@@ -29,7 +29,7 @@ import { createApp } from '../../src/api/index.js';
 import { createBackup } from '../../src/cli/backup.js';
 import { runRestore } from '../../src/cli/restore.js';
 import { runReset } from '../../src/cli/reset.js';
-import { getHookTemplates } from '../../src/cli/onboard.js';
+import { getHookTemplates } from '../../src/cli/hooks.js';
 import type { TokensFileConfig } from '../../src/auth/tokens.js';
 
 function pkceChallenge(verifier: string): string {
@@ -172,39 +172,37 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
 
       core.stateTree.mutate([{ op: 'delete', node_id: delId }]);
       expect(core.vectorStore.getStoredEmbedText('node', delId)).toBeNull();
-      if (core.vectorStore.isVecEnabled) {
-        const hits = core.vectorStore.search({ embedding: vec, limit: 5 });
-        expect(hits.find(h => h.source_id === delId)).toBeUndefined();
-      }
+      expect(core.vectorStore.isVecEnabled).toBe(true);
+      const hits = core.vectorStore.search({ embedding: vec, limit: 5 });
+      expect(hits.find(h => h.source_id === delId)).toBeUndefined();
 
       // b) storage-06: small namespace NOT starved by 30 identical vectors in a larger namespace
-      if (core.vectorStore.isVecEnabled) {
-        const targetVec = new Float32Array(32);
-        targetVec[0] = 1.0;
-        const smallVec = new Float32Array(32);
-        smallVec[0] = 0.7;
-        smallVec[1] = 0.714;
+      expect(core.vectorStore.isVecEnabled).toBe(true);
+      const targetVec = new Float32Array(32);
+      targetVec[0] = 1.0;
+      const smallVec = new Float32Array(32);
+      smallVec[0] = 0.7;
+      smallVec[1] = 0.714;
 
-        const largeCore = core.forNamespace('ns-large');
-        for (let i = 0; i < 30; i++) {
-          largeCore.vectorStore.store({
-            source_type: 'node',
-            source_id: `large-${i}`,
-            text: `Large item ${i}`,
-            embedding: targetVec,
-          });
-        }
-        core.vectorStore.store({
+      const largeCore = core.forNamespace('ns-large');
+      for (let i = 0; i < 30; i++) {
+        largeCore.vectorStore.store({
           source_type: 'node',
-          source_id: 'small-only-1',
-          text: 'Small namespace needle',
-          embedding: smallVec,
+          source_id: `large-${i}`,
+          text: `Large item ${i}`,
+          embedding: targetVec,
         });
-
-        const smallHits = core.vectorStore.search({ embedding: targetVec, limit: 3 });
-        expect(smallHits).toHaveLength(1);
-        expect(smallHits[0]!.source_id).toBe('small-only-1');
       }
+      core.vectorStore.store({
+        source_type: 'node',
+        source_id: 'small-only-1',
+        text: 'Small namespace needle',
+        embedding: smallVec,
+      });
+
+      const smallHits = core.vectorStore.search({ embedding: targetVec, limit: 3 });
+      expect(smallHits).toHaveLength(1);
+      expect(smallHits[0]!.source_id).toBe('small-only-1');
 
       // c) storage-08: sanitizeFtsQuery handles hyphens, dots, colons, and FTS operators
       core.stateTree.mutate([
@@ -317,10 +315,9 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
     expect(
       (core.db.prepare('SELECT COUNT(*) AS n FROM idempotency_keys WHERE namespace = ?').get('proj:reset') as { n: number }).n,
     ).toBe(0);
-    if (core.vectorStore.isVecEnabled) {
-      const vecCount = (core.vecDb.db.prepare('SELECT COUNT(*) AS n FROM vec_embeddings').get() as { n: number }).n;
-      expect(vecCount).toBe(0);
-    }
+    expect(core.vectorStore.isVecEnabled).toBe(true);
+    const vecCount = (core.vecDb.db.prepare('SELECT COUNT(*) AS n FROM vec_embeddings').get() as { n: number }).n;
+    expect(vecCount).toBe(0);
     const briefAfterReset = getContextBrief(core, { project: 'proj:reset', readScopes: ['proj:reset'] });
     expect(briefAfterReset).not.toContain('Old handoff summary');
 
@@ -382,7 +379,7 @@ describe('P1 Audit Fixes (Accuracy, Integrity, OAuth, Rate Limiter, Hooks)', () 
       { mode: 0o755 },
     );
 
-    const tpl = getHookTemplates({ engramBin: stubBin, hostAi: 'claude' });
+    const tpl = getHookTemplates({ dataDir: tmpDir, namespace: 'default', engramBin: stubBin, hostAi: 'claude' });
     const hookScript = path.join(tmpDir, 'session-end-autosave.mjs');
     fs.writeFileSync(hookScript, tpl.sessionEndAutosave, { mode: 0o755 });
 

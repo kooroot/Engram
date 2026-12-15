@@ -7,9 +7,10 @@ import {
   type CallerContext,
   type PolicyHookService,
 } from '../policy/index.js';
-import { buildHierarchyScopes, normalizeReadScopes } from '../engine/scopes.js';
+import { briefScopes, normalizeReadScopes } from '../engine/scopes.js';
 import {
   assertValidReadScope,
+  assertValidNamespace,
   formatToolError,
   type ToolRuntimeContext,
 } from './context.js';
@@ -37,6 +38,8 @@ export async function resolveAndAuthorizeBriefScopes(
 ): Promise<string[]> {
   const { policy, caller, defaultNamespace, project, task_id, read_scopes } = opts;
 
+  if (project?.includes('*')) throw new Error('Invalid project name');
+  if (project?.startsWith('project:')) assertValidNamespace(project);
   const explicitRequest = Boolean(read_scopes && read_scopes.length > 0);
   let effectiveScopes: string[];
 
@@ -53,17 +56,7 @@ export async function resolveAndAuthorizeBriefScopes(
     return effectiveScopes;
   }
 
-  if (project) {
-    effectiveScopes = buildHierarchyScopes({
-      project,
-      fallbackNamespace: caller.defaultNamespace ?? defaultNamespace,
-    });
-  } else {
-    const base = caller.readScopes.length > 0
-      ? normalizeReadScopes(defaultNamespace, caller.readScopes)
-      : [caller.defaultNamespace ?? defaultNamespace];
-    effectiveScopes = base.includes('global') ? base : ['global', ...base];
-  }
+  effectiveScopes = briefScopes(defaultNamespace, project).map(assertValidNamespace);
 
   const authorized: string[] = [];
   let deferredGlobalError: unknown = null;
@@ -102,7 +95,7 @@ export function registerContextBrief(server: McpServer, ctx: ToolRuntimeContext)
       'Returns pinned global rules/preferences + latest active task handoff + key project decisions inside a strict token budget.',
     inputSchema: {
       project: z.string().max(64).optional()
-        .describe('Project identifier or scope (e.g. "agent-hub" or "project:agent-hub")'),
+        .describe('Project name or node ID in the default graph, or an explicit namespace such as project:agent-hub'),
       task_id: z.string().max(128).optional()
         .describe('Active task ID to pull the latest handoff packet and task-scoped nodes'),
       max_tokens: z.number().min(100).max(8000).default(1500)
@@ -116,7 +109,7 @@ export function registerContextBrief(server: McpServer, ctx: ToolRuntimeContext)
       const effectiveScopes = await resolveAndAuthorizeBriefScopes({
         policy: ctx.policy,
         caller,
-        defaultNamespace: ctx.core.config.namespace,
+        defaultNamespace: caller.defaultNamespace ?? ctx.core.config.namespace,
         project,
         task_id,
         read_scopes,

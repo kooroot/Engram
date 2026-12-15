@@ -223,101 +223,70 @@ export interface ContextBriefInput {
  *   3. Project status, key decisions, and insights
  */
 export function buildContextBrief(input: ContextBriefInput): string {
-  const maxTokens = input.maxTokens ?? 1500;
-  const maxChars = tokenCharBudget(maxTokens);
+  const maxChars = tokenCharBudget(input.maxTokens ?? 1500);
   const parts: string[] = [];
-  let usedChars = 0;
+  let remaining = maxChars;
 
-  const pushIfFits = (block: string, required = false): boolean => {
-    const sep = parts.length > 0 ? 2 : 0;
-    if (usedChars + sep + block.length <= maxChars) {
-      parts.push(block);
-      usedChars += sep + block.length;
-      return true;
-    }
-    if (required && maxChars - usedChars - sep > 40) {
-      const slice = block.slice(0, Math.max(20, maxChars - usedChars - sep - 15)) + '\n...(truncated)';
-      parts.push(slice);
-      usedChars += sep + slice.length;
-      return true;
-    }
-    return false;
-  };
-
-  const headerBits = ['# Engram Context Brief'];
-  if (input.project) headerBits.push(`project: ${input.project}`);
-  if (input.taskId) headerBits.push(`task: ${input.taskId}`);
-  headerBits.push(`scopes: ${input.scopes.join(', ')}`);
-  pushIfFits(headerBits.join(' | '), true);
-
-  // 1. Pinned rules & preferences
-  const pinnedLines: string[] = [];
-  for (const r of input.rules) {
-    const body = r.summary ?? JSON.stringify(r.properties);
-    pinnedLines.push(`- [RULE] **${r.name}**: ${body}`);
-  }
-  for (const p of input.preferences) {
-    const body = p.summary ?? JSON.stringify(p.properties);
-    pinnedLines.push(`- [PREF] **${p.name}**: ${body}`);
-  }
-  if (pinnedLines.length > 0) {
-    pushIfFits(`## Global Rules & Preferences\n${pinnedLines.join('\n')}`, true);
+  // Leave a fair share for each pending section. A short section returns its
+  // unused space to the next one. Never let one oversized item erase a section.
+  function append(text: string, pending = 0, separator = '\n\n'): void {
+    const prefix = parts.length ? separator : '';
+    const room = Math.floor(remaining / (pending + 1)) - prefix.length;
+    if (room <= 0) return;
+    const suffix = '…';
+    const clipped = text.length <= room
+      ? text
+      : text.slice(0, room - suffix.length).replace(/[\uD800-\uDBFF]$/, '') + suffix;
+    parts.push(prefix + clipped);
+    remaining -= prefix.length + clipped.length;
   }
 
-  // 2. Latest Task Handoff
-  if (input.latestHandoff) {
-    const h = input.latestHandoff;
-    const hLines = [
+  const line = (node: Node, label = node.type) =>
+    `- [${label}] **${node.name}**: ${node.summary ?? JSON.stringify(node.properties)}`;
+  const pinned = [
+    ...input.rules.map(node => line(node, 'RULE')),
+    ...input.preferences.map(node => line(node, 'PREF')),
+  ];
+  const handoff = input.latestHandoff;
+  const rank = ['project', 'decision', 'insight', 'fact'];
+  const ordered = [...input.projectNodes].sort((a, b) => {
+    const order = (type: string) => rank.includes(type) ? rank.indexOf(type) : rank.length;
+    return order(a.type) - order(b.type) || b.confidence - a.confidence
+      || b.updated_at.localeCompare(a.updated_at) || b.id.localeCompare(a.id);
+  });
+  const project = Number(ordered.length > 0);
+  const next = project + Number(!!handoff);
+  const header = ['# Engram Context Brief'];
+  if (input.project) header.push(`project: ${input.project}`);
+  if (input.taskId) header.push(`task: ${input.taskId}`);
+  header.push(`scopes: ${input.scopes.join(', ')}`);
+  append(header.join(' | '), next + Number(pinned.length > 0) || 1);
+
+  if (pinned.length) {
+    const global = input.scopes.includes('global') || input.scopes.includes('*');
+    append(`## ${global ? 'Global ' : ''}Rules & Preferences\n${pinned.join('\n')}`, next);
+  }
+  if (handoff) {
+    const h = handoff;
+    const lines = [
       `## Latest Handoff (task: ${h.task_id})`,
       `status: ${h.status} | from: ${h.from_agent}${h.from_role ? ` (${h.from_role})` : ''}${h.to_role ? ` -> ${h.to_role}` : ''} | at: ${h.created_at}`,
       h.summary,
     ];
-    if (h.artifacts.length > 0) {
-      hLines.push(`artifacts: ${JSON.stringify(h.artifacts)}`);
-    }
-    if (h.open_issues.length > 0) {
-      hLines.push(`open_issues: ${JSON.stringify(h.open_issues)}`);
-    }
-    pushIfFits(hLines.join('\n'), true);
+    if (h.artifacts.length) lines.push('artifacts: ' + JSON.stringify(h.artifacts));
+    if (h.open_issues.length) lines.push('open_issues: ' + JSON.stringify(h.open_issues));
+    append(lines.join('\n'), project);
   }
-
-  // 3. Project nodes (prioritize project, decision, insight, fact)
-  if (input.projectNodes.length > 0) {
-    const typeRank = (t: string): number => {
-      if (t === 'project') return 4;
-      if (t === 'decision') return 3;
-      if (t === 'insight') return 2;
-      if (t === 'fact') return 1;
-      return 0;
-    };
-    const ordered = [...input.projectNodes].sort((a, b) => {
-      const tr = typeRank(b.type) - typeRank(a.type);
-      if (tr !== 0) return tr;
-      if (b.confidence !== a.confidence) return b.confidence - a.confidence;
-      return b.updated_at.localeCompare(a.updated_at);
-    });
-
-    const nodeLines: string[] = ['## Project Decisions & Context'];
-    let addedAny = false;
-    for (const node of ordered) {
-      const body = node.summary ?? JSON.stringify(node.properties);
-      const line = `- [${node.type}] **${node.name}**: ${body}`;
-      const candidate = [...nodeLines, line].join('\n');
-      if (usedChars + 2 + candidate.length > maxChars) {
-        if (addedAny) break;
-        continue;
-      }
-      nodeLines.push(line);
-      addedAny = true;
-    }
-    if (addedAny) {
-      pushIfFits(nodeLines.join('\n'));
+  if (ordered.length) {
+    append('## Project Decisions & Context');
+    for (const [index, node] of ordered.entries()) {
+      const text = line(node);
+      if (remaining < Math.min(50, text.length + 1)) break;
+      // The first project summary and first decision must both fit, even if
+      // a project's running journal alone exceeds the requested token budget.
+      append(text, Number(index === 0 && node.type === 'project' && ordered.length > 1), '\n');
     }
   }
-
-  if (parts.length <= 1) {
-    return `${parts[0] ?? '# Engram Context Brief'}\n\nNo rules, handoffs, or project context found for scopes: ${input.scopes.join(', ')}.`;
-  }
-
-  return parts.join('\n\n');
+  if (parts.length === 1) append('No rules, handoffs, or project context found.');
+  return parts.join('');
 }

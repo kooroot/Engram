@@ -1,6 +1,7 @@
 import { expandNeighborhood } from '../engine/graph-traversal.js';
 import { buildContext, buildContextBrief, CONTEXT_MAX_PER_TYPE } from '../engine/context-builder.js';
-import { buildHierarchyScopes, normalizeReadScopes, resolveScopedNodes } from '../engine/scopes.js';
+import { scopeAllowed } from '../policy/index.js';
+import { briefScopes, normalizeReadScopes, resolveScopedNodes } from '../engine/scopes.js';
 import type { Node, Edge, TaskHandoff } from '../types/index.js';
 import { metrics, startTimer, safeNamespaceLabel } from '../metrics.js';
 import type { EngramCore } from './core.js';
@@ -115,37 +116,51 @@ export interface ContextBriefOptions {
 export function getContextBrief(core: EngramCore, opts: ContextBriefOptions = {}): string {
   const scopes = opts.readScopes && opts.readScopes.length > 0
     ? normalizeReadScopes(core.config.namespace, opts.readScopes)
-    : buildHierarchyScopes({ project: opts.project, fallbackNamespace: core.config.namespace });
+    : briefScopes(core.config.namespace, opts.project);
 
-  const hasGlobal = scopes.includes('global') || scopes.includes('*');
-  const rules = hasGlobal
-    ? core.stateTree.getNodesByTypeInScopes('rule', ['global'], 20)
-    : core.stateTree.getNodesByTypeInScopes('rule', scopes, 20);
-  const preferences = hasGlobal
-    ? core.stateTree.getNodesByTypeInScopes('preference', ['global'], 12)
-    : core.stateTree.getNodesByTypeInScopes('preference', scopes, 12);
-
-  const nonGlobalScopes = scopes.filter(s => s !== 'global');
-  const projectScopes = nonGlobalScopes.length > 0 ? nonGlobalScopes : scopes;
+  const projectName = opts.project?.replace(/^project:/, '');
+  const namespace = projectName ? 'project:' + projectName : undefined;
+  const dedicated = namespace && scopeAllowed(scopes, namespace) ? namespace : undefined;
+  const nonGlobal = scopes.filter(s => s !== 'global');
+  const projectScopes = dedicated ? [dedicated] : nonGlobal.length ? nonGlobal : scopes;
+  const pinnedScopes = dedicated
+    ? (scopeAllowed(scopes, 'global') ? ['global', dedicated] : [dedicated])
+    : scopes;
+  const rules = core.stateTree.getNodesByTypeInScopes('rule', pinnedScopes, 20);
+  const preferences = core.stateTree.getNodesByTypeInScopes('preference', pinnedScopes, 12);
 
   const projectNodeMap = new Map<string, Node>();
-  for (const t of ['project', 'decision', 'insight', 'fact']) {
-    for (const n of core.stateTree.getNodesByTypeInScopes(t, projectScopes, 8)) {
-      projectNodeMap.set(n.id, n);
+  const byName = Boolean(projectName && !dedicated);
+  if (projectName && byName) {
+    // A shared graph may contain hundreds of projects. Resolve the requested
+    // anchor before limiting results so an unrelated project cannot displace it.
+    const byId = core.stateTree.getNodeInScopes(projectName, projectScopes);
+    const anchor = byId?.type === 'project' && !byId.archived
+      ? byId : core.stateTree.getNodeByNameInScopes(projectName, projectScopes, 'project');
+    if (anchor) {
+      projectNodeMap.set(anchor.id, anchor);
+      const owner = core.forNamespace(anchor.namespace ?? core.config.namespace);
+      for (const node of owner.stateTree.getProjectMemories(anchor.id, 8)) projectNodeMap.set(node.id, node);
+    }
+  } else {
+    for (const type of ['project', 'decision', 'insight', 'fact']) {
+      for (const node of core.stateTree.getNodesByTypeInScopes(type, projectScopes, 8)) {
+        projectNodeMap.set(node.id, node);
+      }
     }
   }
   if (opts.taskId) {
-    for (const n of core.stateTree.getNodesByTask(opts.taskId, scopes, 10)) {
-      projectNodeMap.set(n.id, n);
-    }
+    for (const n of core.stateTree.getNodesByTask(opts.taskId, projectScopes, 10)) projectNodeMap.set(n.id, n);
   }
-
   const latestHandoff: TaskHandoff | null = opts.taskId
-    ? core.handoffStore.getLatest(opts.taskId, scopes)
-    : (core.handoffStore.listRecent(projectScopes, 1)[0] ?? null);
+    ? core.handoffStore.getLatest(opts.taskId, projectScopes)
+    : byName ? null : (core.handoffStore.listRecent(projectScopes, 1)[0] ?? null);
 
+  if (byName && !projectNodeMap.size && !rules.length && !preferences.length && !latestHandoff) {
+    return 'No relevant context found.';
+  }
   return buildContextBrief({
-    project: opts.project,
+    project: (byName && projectName ? projectNodeMap.get(projectName)?.name : undefined) ?? opts.project,
     taskId: opts.taskId,
     scopes,
     rules,

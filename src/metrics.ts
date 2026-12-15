@@ -35,7 +35,7 @@ const MAX_SERIES_PER_METRIC = 10_000;
 
 function labelsKey(labels: LabelValues): string {
   const sorted = Object.keys(labels).sort();
-  return sorted.map(k => `${k}=${labels[k]}`).join(',');
+  return JSON.stringify(sorted.map(k => [k, labels[k]]));
 }
 
 function formatLabels(labels: LabelValues): string {
@@ -48,6 +48,16 @@ function escapeLabel(v: string): string {
   return v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 }
 
+// Reserve one series per instrument for overflow so counts and histogram
+// observations remain visible. Gauges expose the latest overflow sample.
+const overflow = new Map<string, number>();
+function boundedSeries(metric: string, entries: ReadonlyMap<string, unknown>, labels: LabelValues) {
+  const key = labelsKey(labels);
+  if (entries.size < MAX_SERIES_PER_METRIC - 1 || entries.has(key)) return { key, labels };
+  overflow.set(metric, (overflow.get(metric) ?? 0) + 1);
+  return { key: 'overflow', labels: { overflow: 'true' } };
+}
+
 class Counter {
   private entries = new Map<string, CounterEntry>();
   constructor(
@@ -56,13 +66,13 @@ class Counter {
   ) {}
 
   inc(labels: LabelValues = {}, by: number = 1): void {
-    const key = labelsKey(labels);
+    const series = boundedSeries(this.name, this.entries, labels);
+    const key = series.key;
     const existing = this.entries.get(key);
     if (existing) {
       existing.value += by;
     } else {
-      if (this.entries.size >= MAX_SERIES_PER_METRIC) return;
-      this.entries.set(key, { labels, value: by });
+      this.entries.set(key, { labels: series.labels, value: by });
     }
   }
 
@@ -87,9 +97,8 @@ class Gauge {
   ) {}
 
   set(labels: LabelValues, value: number): void {
-    const key = labelsKey(labels);
-    if (!this.entries.has(key) && this.entries.size >= MAX_SERIES_PER_METRIC) return;
-    this.entries.set(key, { labels, value });
+    const series = boundedSeries(this.name, this.entries, labels);
+    this.entries.set(series.key, { labels: series.labels, value });
   }
 
   render(): string {
@@ -116,11 +125,11 @@ class Histogram {
   ) {}
 
   observe(labels: LabelValues, valueSeconds: number): void {
-    const key = labelsKey(labels);
+    const series = boundedSeries(this.name, this.entries, labels);
+    const key = series.key;
     let entry = this.entries.get(key);
     if (!entry) {
-      if (this.entries.size >= MAX_SERIES_PER_METRIC) return;
-      entry = { labels, buckets: new Map(this.buckets.map(b => [b, 0])), sum: 0, count: 0 };
+      entry = { labels: series.labels, buckets: new Map(this.buckets.map(b => [b, 0])), sum: 0, count: 0 };
       this.entries.set(key, entry);
     }
     entry.count++;
@@ -228,7 +237,13 @@ export const metrics = {
 };
 
 export function renderMetrics(): string {
-  const parts: string[] = [];
+  const parts: string[] = [[
+    '# HELP engram_metric_overflow_total Observations folded into the overflow series by metric',
+    '# TYPE engram_metric_overflow_total counter',
+    ...(overflow.size
+      ? Array.from(overflow, ([metric, n]) => `engram_metric_overflow_total${formatLabels({ metric })} ${n}`)
+      : ['engram_metric_overflow_total 0']),
+  ].join('\n')];
   for (const m of Object.values(metrics)) {
     parts.push(m.render());
   }

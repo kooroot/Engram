@@ -64,13 +64,23 @@ export function runMaintenanceCycle(
   }
 
   const report = runMaintenance(core.db, ns, core.config.maintenance, false);
-  // storage-05: purge vectors for any nodes archived during maintenance
-  if (report.archived > 0) {
-    const archivedRows = core.db.prepare(
-      'SELECT id FROM nodes WHERE namespace = ? AND archived = 1',
-    ).all(ns) as Array<{ id: string }>;
-    for (const r of archivedRows) {
-      core.vectorStore.removeBySource('node', r.id);
+  // Only writers clean up stale embeddings. Sweep previously archived nodes
+  // as well as this run's changes, in bounded pages, with no work on dry-run.
+  if (core.vectorStore.isVecEnabled) {
+    const page = core.vecDb.db.prepare(`
+      SELECT source_id FROM embeddings
+      WHERE namespace = ? AND source_type = 'node' AND source_id > ?
+      ORDER BY source_id LIMIT 256
+    `);
+    const active = core.db.prepare('SELECT 1 FROM nodes WHERE id = ? AND namespace = ? AND archived = 0');
+    let cursor = '';
+    for (;;) {
+      const rows = page.all(ns, cursor) as { source_id: string }[];
+      if (!rows.length) break;
+      for (const { source_id } of rows) {
+        if (!active.get(source_id, ns)) core.vectorStore.removeBySource('node', source_id);
+        cursor = source_id;
+      }
     }
   }
   // storage-13: prune expired idempotency keys (7d) and aged usage logs (90d)

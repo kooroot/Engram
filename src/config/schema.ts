@@ -1,9 +1,15 @@
 import { z } from 'zod';
 
+const dbName = z.string().trim().min(1).refine(
+  name => !/[\\/\0]/.test(name) && !['.', '..', 'meta.json', 'engram.env', 'tokens.yaml', 'backups', 'hooks'].includes(name.toLowerCase())
+    && !/-(wal|shm|journal)$/i.test(name),
+  'Expected a database filename inside the data directory',
+);
+
 export const ConfigSchema = z.object({
   dataDir: z.string().trim().min(1),
-  dbFilename: z.string().default('engram.db'),
-  vecDbFilename: z.string().default('engram-vec.db'),
+  dbFilename: dbName.default('engram.db'),
+  vecDbFilename: dbName.default('engram-vec.db'),
 
   /** Namespace for memory isolation (multi-tenant/multi-project, supports scoped forms like `project:foo` or `team:bar`). Default 'default'. */
   namespace: z.string().min(1).max(64).regex(/^[a-zA-Z0-9_\-.:]+$/,

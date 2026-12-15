@@ -178,14 +178,14 @@ export async function authorizeCaller(
  * Default CallerContext for local stdio MCP sessions and CLI invocations.
  * Reads optional `ENGRAM_AGENT_ID`, `ENGRAM_AGENT_ROLE`, `ENGRAM_READ_SCOPES`.
  */
-export function createLocalCallerContext(namespace: string): CallerContext {
-  const envScopes = process.env['ENGRAM_READ_SCOPES']
+export function createLocalCallerContext(namespace: string, env = process.env): CallerContext {
+  const envScopes = env['ENGRAM_READ_SCOPES']
     ?.split(',')
     .map(s => s.trim())
     .filter(Boolean);
   return {
-    agentId: process.env['ENGRAM_AGENT_ID']?.trim() || 'local-stdio',
-    role: process.env['ENGRAM_AGENT_ROLE']?.trim() || undefined,
+    agentId: env['ENGRAM_AGENT_ID']?.trim() || 'local-stdio',
+    role: env['ENGRAM_AGENT_ROLE']?.trim() || undefined,
     defaultNamespace: namespace,
     readScopes: envScopes && envScopes.length > 0 ? envScopes : [namespace],
     writeScopes: ['*'],

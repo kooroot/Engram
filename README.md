@@ -15,7 +15,7 @@
 
 ---
 
-Engram is a **local + remote MCP memory hub** that gives AI agents (Claude Code, Codex CLI, Gemini CLI and custom orchestrators) structured, persistent memory backed by a **State-Transition Knowledge Graph**. Instead of stuffing context into markdown files or re-embedding every conversation, Engram separates immutable history from mutable state — so an agent updates a single fact in O(1) while preserving a content hash chain, version history and per-agent attribution.
+Engram is a **local + remote MCP memory hub** that gives AI agents (Claude Code, Codex CLI, Gemini CLI and custom orchestrators) structured, persistent memory backed by a **State-Transition Knowledge Graph**. Engram separates the event log from mutable graph state. Each agent can update one fact while retaining version history and per-agent attribution.
 
 ```
 Agent learns "Alice got promoted"
@@ -32,20 +32,35 @@ Agent needs context about Alice across global + project scopes
 | Problem | Traditional Approach | Engram v3 |
 |---------|---------------------|-----------|
 | Update a fact | Rewrite / summarize entire doc | `UPDATE nodes SET … WHERE id = ?` (atomic `BEGIN IMMEDIATE`) |
-| Recall an entity | Embed + search + pray | Direct O(1) graph lookup + batched BFS + FTS5 + `sqlite-vec` |
+| Recall an entity | Embed + search + pray | Indexed graph lookup + batched BFS + FTS5 + `sqlite-vec` |
 | Multi-agent memory | Isolated per-tool siloes | Shared `global` + `project:*` + `team:*` scopes with `CallerContext` attribution |
 | Cloud connectors | Local stdio only | Streamable HTTP `/mcp` + OAuth 2.1 (PKCE `S256`, rotating refresh, `/revoke`) + `tokens.yaml` |
 | Native SQLite builds | `better-sqlite3` ABI breakage | Zero-native-compile `node:sqlite` on Node + `bun:sqlite` on Bun |
 | Agent handoffs | Lost between sessions | Structured `engram_handoff_pack` + idempotent retries (`idempotency_key`) |
-| Audit trail | Overwritten and lost | Per-namespace SHA-256 content chain in `events` + versioned `node_history` |
+| Audit trail | Overwritten and lost | Per-namespace SHA-256 event chain, metadata digest and versioned `node_history` |
 
-## Upgrading to 3.1.0
+## Upgrading
+
+Check the [changelog](CHANGELOG.md) for the changes included in each build. Stop all MCP servers and hook writers before switching versions. Take a backup with the installed version and keep an offline copy of both SQLite databases.
+
+### From 2.x to 3.x
+
+Since 3.0, Engram defaults to `~/.engram` regardless of the working directory. It no longer discovers `./data/engram.db`. If that is where your memory lives, set `ENGRAM_DATA_DIR` to the **absolute path of that data directory** before launching the CLI or server. Use the same directory when configuring clients with `engram onboard`. Check the directory and node counts in `engram status` before writing new memories.
+
+### 3.1.0
 
 - Use Bun 1.4.2+ or Node.js 24.17.0+ with SQLite FTS5.
 - Run `engram onboard` once after upgrading. It removes legacy per-turn `Stop` autosave hooks and installs `SessionEnd` hooks for Claude, Codex and Gemini.
 - `tokens.yaml` must contain at least one credential, use only known keys, and have mode `0600`. Dynamic registration cannot be combined with automatic OAuth approval.
 - `mutate_state` now supports `{ op: "unarchive", node_id }`. Fuzzy matches are review-only and never merge automatically.
 - The old `engram tui` alias and `getHookTemplates().stopAutosave` surface were removed. Use `engram usage` and `sessionEndAutosave`.
+
+### 3.2.0
+
+1. Upgrade all writers together. The first normal open (for example, `engram status`) checks existing event content and records an integrity baseline in `event_heads`. An older writer cannot maintain this baseline.
+2. Run `engram doctor` to check both databases and the event chain. A diagnostic run before initialization only verifies the existing content chain. Metadata changes and deleted tail records from before the baseline cannot be detected retrospectively. The digest resides in the same database and cannot prove integrity against replacement of the entire database.
+3. Re-run `engram onboard` to refresh managed hooks with the chosen data directory, namespace and agent ID. Check `engram maintenance --dry-run` before enabling regular maintenance.
+4. To roll back, stop every writer, run `engram backups` and restore the supported pre-upgrade snapshot with `engram restore <id>`. The new recovery commands work even when the live schema is newer than the running binary. Normal access and restoration of an unsupported snapshot remain blocked.
 
 ## Quick Start
 
@@ -115,6 +130,10 @@ Engram exposes the same knowledge graph through four interfaces:
 | `log_event` | Append to immutable SHA-256 hash-chained event log |
 | `merge_nodes` | Unify same-type active duplicates (re-points edges, archives source, cleans vectors) |
 
+**Selecting memory.** A credential's scopes limit what it can read. Without an explicit selection, reads use the caller's namespace, including `X-Engram-Namespace` on HTTP MCP. A wildcard credential still reads one namespace by default. For a combined view, pass `read_scopes: ["global", "project:hub"]` or `["project:*"]` to tools that support it. Writes target one namespace. Use the returned node's namespace when updating it.
+
+In the shared `default` namespace, pass a project node ID or name to `engram_context_brief` to focus on that project's linked memories. Use an ID when names overlap. A qualified project such as `project:hub` requests the project namespace and authorized global context. An explicit `read_scopes` list overrides the inferred selection.
+
 ### CLI Highlights
 
 ```bash
@@ -128,16 +147,20 @@ engram maintenance --dry-run               # accurate preview of decay / archive
 engram maintenance --dedup --compact-history
 
 # Backups & restore (VACUUM INTO snapshots + live-process guard)
-engram backup --label before-upgrade
+engram backup --label before-upgrade --keep 5
+engram backups
 engram restore --latest
 
-# Export / import (preserves attribution, edges, FTS5, vectors, and event chain)
+# JSON transfer rebuilds FTS5 and chains imported events into the target journal
 engram --namespace project:hub export > hub.json
 engram import hub.json --target project:hub --strategy merge
+engram --namespace project:hub reembed     # optional, vectors are separate from the JSON bundle
 
 # Remote Streamable HTTP MCP + OAuth 2.1 + REST server
 engram serve --port 3333 --host 127.0.0.1
 ```
+
+The CLI streams one JSON document on export. Import validates the rows in a private temporary SQLite database before it opens the destination. Allow temporary disk space for a copy of the bundle and its indexes. Malformed input cannot partially populate the destination. The library's `exportNamespace()` returns an in-memory object. REST import has a separate byte limit.
 
 ### REST API
 
@@ -168,6 +191,8 @@ See [docs/REMOTE_MCP.md](docs/REMOTE_MCP.md) for full setup with Cloudflare Tunn
 
 ## Write and query behavior
 
+- Supply `expected_version` with an update, delete or unarchive to detect concurrent changes. A stale version returns `VERSION_CONFLICT` (HTTP 409) and rolls back the batch. Read the current node before retrying.
+- Maintenance keeps projects, decisions, rules, preferences and nodes with a live relationship to another active node. Reads leave timestamps unchanged. Unlinked memories can still be archived, including eligible orphans after 30 days by default.
 - A keyed write and its replay record commit together in the main SQLite database. A retry with the same namespace, key, tool, caller attribution and payload replays the recorded response. A conflicting payload or tool is rejected. Keys expire after seven days. Embedding work starts after commit.
 - For `query_engram`, use `node_name` with `node_type` to distinguish entities with the same name. Lookup and exact deduplication both trim, lowercase and apply Unicode NFKC normalization.
 - `max_tokens` bounds the estimated size of the tool text (3.3 characters per token). JSON responses prioritize nodes, then edges. Oversized nodes may appear as references with `id`, `type`, `name` and `namespace`. Check `meta.truncated` and fetch by ID with a larger budget for more detail.
@@ -194,23 +219,26 @@ Cloud Agents (HTTPS) ──▶ Hono Edge (/mcp + OAuth 2.1 + REST /api/*)
 
 ## Configuration
 
-The CLI loads `engram.env`, then resolves explicit overrides > environment variables > defaults. Library calls do not mutate `process.env`; call `autoLoadEngramEnv()` explicitly if an embedding application wants file-based configuration. See `.env.example` for the full reference.
+Both the CLI and library read `<dataDir>/engram.env`. Explicit options take precedence over the process environment, then the selected file, then defaults. `loadConfig()` and `createApp()` keep file values local to the instance. For process-wide loading, import `autoLoadEngramEnv(dataDir?)` or `loadEnvFile(filePath)` from `@kooroot/engram`. Set `ENGRAM_NO_ENV_FILE=1` in the environment to disable automatic loading.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ENGRAM_DATA_DIR` | `~/.engram` | Directory for SQLite databases (`0700` dir, `0600` DB files) |
+| `ENGRAM_DATA_DIR` | `~/.engram` | SQLite data directory. Newly created directories use `0700` on POSIX |
 | `ENGRAM_NAMESPACE` | `default` | Default namespace (`default`, `global`, `project:foo`, `team:bar`) |
-| `ENGRAM_EMBEDDING_PROVIDER` | `none` | `none`, `openai`, `ollama` (default 768-dim), `local`, or `shell` (`none` never sends data to OpenAI even if `OPENAI_API_KEY` is exported) |
-| `ENGRAM_TOKENS_FILE` | `~/.engram/tokens.yaml` | Per-agent Bearer tokens & OAuth clients (fails closed on parse error) |
+| `ENGRAM_NAMESPACE_ALLOWLIST` | *(unset)* | Exact additional HTTP namespaces. When set, REST and MCP grants are limited to these names and the server default. Wildcard read requests must be replaced with an explicit list |
+| `ENGRAM_EMBEDDING_PROVIDER` | `none` | `none`, `openai`, `ollama` (default 768-dim), `local`, or `shell` (`none` disables embedding requests) |
+| `ENGRAM_TOKENS_FILE` | `<dataDir>/tokens.yaml` or `~/.engram/tokens.yaml` | Per-agent Bearer tokens & OAuth clients (fails closed on parse error) |
 | `ENGRAM_API_TOKEN` | — | Wildcard Bearer token(s), comma-separated |
 | `ENGRAM_PUBLIC_URL` | — | Public HTTPS origin for OAuth 2.1 metadata & Host allowlist |
 | `ENGRAM_OAUTH_APPROVAL_SECRET` | — | Operator secret required on interactive `/authorize` |
 | `ENGRAM_OAUTH_DYNAMIC_REGISTRATION` | `0` | Set `1` to enable RFC 7591 `POST /register` |
 | `ENGRAM_CORS_ORIGIN` | *(none)* | Explicit comma-separated allowed browser origins (never `*` by default) |
-| `ENGRAM_ALLOWED_HOSTS` | *(loopback + publicUrl)* | Additional allowed `Host` headers (DNS rebinding protection) |
+| `ENGRAM_ALLOWED_HOSTS` | *(loopback + publicUrl)* | Additional allowed `Host` values, e.g. `192.168.1.5:3333` or `[::1]:3333` |
 | `ENGRAM_TRUST_PROXY` | `0` | Set `1` to honor `X-Forwarded-For` / `X-Forwarded-Host` behind a trusted proxy |
 | `ENGRAM_ALLOW_UNAUTHENTICATED` | `0` | Explicit opt-in required to bind a non-loopback host (`0.0.0.0`) without auth |
 | `ENGRAM_RATE_BURST` / `ENGRAM_RATE_PER_SEC` | `60` / `10` | Per-client token-bucket rate limit (`ENGRAM_RATE_LIMIT=off` to disable) |
+| `ENGRAM_BACKUP_KEEP` | `5` | Number of managed snapshots to retain, a positive integer |
+| `ENGRAM_IMPORT_MAX_BYTES` | `16777216` | REST import request limit in bytes. Use the CLI for larger JSON files |
 
 ## Security Model
 
@@ -218,7 +246,7 @@ The CLI loads `engram.env`, then resolves explicit overrides > environment varia
 - **Per-Agent Scope Isolation:** Every MCP tool and REST read/write/export/import endpoint enforces `PolicyHook` against the caller's `readScopes` / `writeScopes` (re-derived live from config on OAuth lookups).
 - **Browser & Network Hardening:** No wildcard CORS by default; cross-origin `Origin` headers and unexpected `Host` headers (DNS rebinding) return `403`; per-endpoint `bodyLimit` and Zod bounds prevent payload DoS; per-agent MCP session caps prevent cross-agent session eviction.
 - **Persistent OAuth 2.1 Hardening:** Tokens are stored only as SHA-256 hex digests; refresh token replay immediately revokes the entire token family; absolute session lifetime (90d) bounds rotation chains.
-- **Local Privacy:** Data directories (`0700`) and SQLite/backup/env files (`0600`) are owner-only on POSIX; `ENGRAM_EMBEDDING_PROVIDER=none` strictly prevents outbound OpenAI calls.
+- **Local privacy.** Engram preserves existing directory permissions and restricts its own database, backup and `engram.env` files on POSIX. Use separate regular files for the two databases. Linked database files are refused. Choose a private data directory and run `chmod 600` on the selected `tokens.yaml` before use. Embeddings and session autosave use separate providers. Review the autosave configuration before sending transcripts to a model.
 
 ## Development
 

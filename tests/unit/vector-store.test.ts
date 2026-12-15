@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { openDatabase, type DbAdapter } from '../../src/db/driver.js';
 import { VEC_MIGRATIONS } from '../../src/db/index.js';
@@ -23,20 +24,7 @@ function setupDb(): DbAdapter {
   return db;
 }
 
-function checkVecAvailable(): boolean {
-  const db = setupDb();
-  try {
-    const sqliteVec = require('sqlite-vec');
-    sqliteVec.load(db);
-    db.close();
-    return true;
-  } catch {
-    db.close();
-    return false;
-  }
-}
-
-const VEC_AVAILABLE = checkVecAvailable();
+const sqliteVec = createRequire(import.meta.url)('sqlite-vec');
 
 function hashVector(text: string, dim: number): Float32Array {
   const vec = new Float32Array(dim);
@@ -124,10 +112,7 @@ describe('VectorStore - With sqlite-vec', () => {
   beforeEach(() => {
     db = setupDb();
     store = new VectorStore(db, DIM);
-    if (VEC_AVAILABLE) {
-      const sqliteVec = require('sqlite-vec');
-      store.enableVec(sqliteVec.load);
-    }
+    expect(store.enableVec(sqliteVec.load)).toBe(true);
   });
 
   afterEach(() => {
@@ -135,7 +120,7 @@ describe('VectorStore - With sqlite-vec', () => {
     if (fs.existsSync(TEST_DB_PATH)) fs.unlinkSync(TEST_DB_PATH);
   });
 
-  it.skipIf(!VEC_AVAILABLE)('should store and search vectors', () => {
+  it('should store and search vectors', () => {
     const texts = ['Alice is a software engineer', 'Bob is a designer', 'The project uses TypeScript'];
     for (let i = 0; i < texts.length; i++) {
       store.store({
@@ -153,7 +138,7 @@ describe('VectorStore - With sqlite-vec', () => {
     expect(results[0].distance).toBe(0);
   });
 
-  it.skipIf(!VEC_AVAILABLE)('should filter by source_type', () => {
+  it('should filter by source_type', () => {
     store.store({ source_type: 'node', source_id: 'n1', text: 'node text', embedding: randomVec(DIM) });
     store.store({ source_type: 'event', source_id: 'e1', text: 'event text', embedding: randomVec(DIM) });
 

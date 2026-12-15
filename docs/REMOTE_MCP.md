@@ -59,6 +59,9 @@ engram serve --host 127.0.0.1 --port 3333
 
 For an intentional non-loopback bind, pass `--allowed-hosts engram.yourdomain.com`
 or set `ENGRAM_PUBLIC_URL` so DNS-rebinding protection knows the public host.
+A port-qualified entry such as `--allowed-hosts 192.168.1.5:3333` permits that host and port. Use brackets for an IPv6 address with a port. On POSIX, restrict the selected `tokens.yaml` to its owner (`chmod 600`). Both the server and `engram doctor` reject group or other access.
+
+For HTTP MCP, send `X-Engram-Namespace: project:hub` on each request for that project. A wildcard grant permits selection of other namespaces but reads only the selected namespace by default. Request an aggregate explicitly with `read_scopes: ["global", "project:hub"]` on supported tools. The server checks each requested scope. When updating a node, select its namespace and include its last observed `expected_version` to guard against concurrent changes.
 
 Endpoints exposed:
 

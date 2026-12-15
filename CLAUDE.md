@@ -6,7 +6,7 @@
 
 ## Core Architecture (3-Tier Storage + Multi-Agent Hub)
 
-1. **Immutable Event Log (`events`)** — Append-only SHA-256 hash-chained ledger per namespace (`src/db/event-log.ts`). Tracks `agent_id`, `role`, and `task_id` (migration `013`).
+1. **Event log (`events`, `event_heads`)** — Per-namespace content chain and cumulative SHA-256 digest over every event field. Event writes and head updates share one transaction (`src/db/event-log.ts`, `src/db/event-integrity.ts`).
 2. **Cognitive State Tree (`nodes`, `edges`, `node_history`, `nodes_fts`)** — Mutable "compiled truth" updated atomically via `mutate_state` / `link_entities` / `merge_nodes` with `BEGIN IMMEDIATE` locks, exact-name write deduplication, review-only fuzzy/semantic suggestions, conditional FTS5 triggers (`012`), and per-node history retention caps (`src/db/state-tree.ts`).
 3. **Semantic Vector Store (`embeddings`, `vec_embeddings`)** — Separate SQLite file (`engram-vec.db`) backed by `sqlite-vec` with batched auto-embedding and skip-unchanged guard (`src/db/vector-store.ts`).
 4. **Multi-Agent Coordination (`idempotency_keys`, `task_handoffs`, `usage_log`, `oauth_tokens`, `oauth_dynamic_clients`)** — Namespace-scoped idempotency with SHA-256 payload verification (`src/db/idempotency.ts`, migrations `014` & `017`), structured cross-agent handoff packets (`src/db/handoffs.ts`), per-agent token usage attribution (`src/db/usage-log.ts`), and SQLite-persisted hashed OAuth 2.1 tokens with family reuse revocation & persisted DCR clients (`src/db/oauth-tokens.ts`, migrations `015` & `016`).
@@ -27,9 +27,9 @@
 
 ```bash
 bun run typecheck          # tsc -p tsconfig.typecheck.json --noEmit (src/ + tests/)
-bun run test               # bun test (all 29 unit + integration test files)
-bun run test:node          # npx vitest run (verify Node.js + node:sqlite compatibility)
-bun run build              # tsc + copy src/db/migrations -> dist/db/
+bun run build              # tsc + copy SQL migrations before CLI tests
+bun run test               # bun test (unit and integration)
+bun run test:node          # Vitest + node:sqlite
 bun run bench              # run scripts/bench-perf.ts hot-path benchmarks
 bun dist/index.js doctor --remote   # verify driver, DB integrity, tokens.yaml, OAuth 2.1, /mcp
 bun dist/index.js serve             # launch Streamable HTTP /mcp + REST server
@@ -39,8 +39,8 @@ bun dist/index.js serve             # launch Streamable HTTP /mcp + REST server
 
 1. **NEVER auto-run `VACUUM`:** `nodes_fts` is explicitly keyed by `nodes.rowid` (`012_conditional_fts_triggers.sql`). Running `VACUUM` can renumber implicit rowids and desync FTS triggers unless `nodes_fts` is rebuilt inside the same transaction.
 2. **Preserve `BEGIN IMMEDIATE` on all writes & migrations:** `initMainDb()`/`initVecDb()` set `busy_timeout = 10000` before `journal_mode = WAL` and run pending migrations inside `BEGIN IMMEDIATE`; `StateTree.mutate()`, `StateTree.link()`, `StateTree.mergeNodes()`, `VectorStore.store()`, and `EventLog.append()` must acquire write locks at transaction start (`txn.immediate()`) to prevent `SQLITE_BUSY_SNAPSHOT` failures under concurrent Remote MCP writers.
-3. **Never decay or archive `rule` / `preference` nodes:** `src/engine/maintenance.ts` filters `type NOT IN ('rule', 'preference')` across decay, low-confidence archival, and orphan archival.
+3. **Keep durable memory active.** Maintenance protects `rule`, `preference`, `project`, `decision` and both ends of live links to other active nodes. Reads never update retention timestamps. Preview and apply must agree.
 4. **Multi-scope read priority:** `team:*` > `project:*` > custom > `global`, EXCEPT `type = 'rule'` pinned in `global` is always retained and ranked first in `buildContext` / `buildContextBrief` (exempt from `maxPerType`).
-5. **Keep `EngineCache` scope-isolated:** Context cache keys must use SHA-256 including sorted `readScopes`, and writes must invalidate both node IDs and target namespace.
+5. **Keep `EngineCache` scope-isolated:** Context cache keys must use SHA-256 including sorted `readScopes`, and writes must invalidate node IDs, the target namespace and all matching wildcard scopes.
 6. **Exact `changes()` under `bun:sqlite`:** `BunSqliteAdapter` queries `SELECT changes()` when `res.changes > 1` so FTS5 trigger shadow-table writes never inflate reported DML row counts.
 7. **Keep `src/public.ts` side-effect-free:** CLI entrypoint lives in `src/index.ts`; library consumers import `src/public.ts` (and subpath exports `./effect`, `./policy`, `./auth`, `./api`, `./mcp`, `./db`).
